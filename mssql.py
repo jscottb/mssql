@@ -17,10 +17,13 @@ MySQL (--mysql) uses pymysql and its own env vars:
   MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, MYSQL_DATABASE
 """
 
+from __future__ import annotations
+
 import argparse
 import csv
 import decimal
 import datetime
+import errno
 import itertools
 import json
 import math
@@ -37,25 +40,44 @@ import base64
 import binascii
 import time
 from io import StringIO
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import ModuleType
+from typing import IO, BinaryIO, Iterator, TypedDict, Union
+
+
+SqlValue = Union[str, int, float, decimal.Decimal, datetime.date, datetime.time,
+                 datetime.timedelta, bytes, bytearray, None]
+BoundParams = Union[tuple[SqlValue, ...], dict[str, SqlValue]]
+
+
+class TransactionFlags(TypedDict):
+    ops: list[tuple[str, str | None]]
+    has_control: bool
 
 # Every driver is optional at import time and checked lazily when a
 # connection is actually requested, so e.g. a MySQL-only install doesn't need
 # pymssql. pymssql handles standard SQL logins; pyodbc handles
 # --trusted-connection (Windows Integrated Auth / SSO), which pymssql's FreeTDS
 # backend cannot do; pymysql handles --mysql.
+pymssql: ModuleType | None
 try:
-    import pymssql
+    import pymssql as _pymssql
+    pymssql = _pymssql
 except ImportError:
     pymssql = None
 
+pyodbc: ModuleType | None
 try:
-    import pyodbc
+    import pyodbc as _pyodbc
+    pyodbc = _pyodbc
 except ImportError:
     pyodbc = None
 
+pymysql: ModuleType | None
 try:
-    import pymysql
+    import pymysql as _pymysql
+    pymysql = _pymysql
 except ImportError:
     pymysql = None
 
@@ -72,7 +94,7 @@ PYMSSQL_INSTALL_HINT = (
 # pyodbc.Error, and pymysql.Error alike. pymssql's low-level _mssql
 # exceptions are not pymssql.Error subclasses, and some Connection methods
 # (rollback() with unread results, for example) let them escape unwrapped.
-DBError = tuple(
+DBError: tuple[type[Exception], ...] = tuple(
     error_type
     for error_type in (
         getattr(pymssql, "Error", None),
@@ -80,7 +102,7 @@ DBError = tuple(
         getattr(pyodbc, "Error", None),
         getattr(pymysql, "Error", None),
     )
-    if isinstance(error_type, type)
+    if isinstance(error_type, type) and issubclass(error_type, Exception)
 )
 
 # pymssql releases before 2.4 return datetimeoffset values as raw bytes and
@@ -115,6 +137,12 @@ MAX_JSON_ARRAY_IMPORT_BYTES = 512 * 1024 * 1024
 # Per-field cap for CSV import. csv.reader's 128 KiB default is far below what
 # .export writes for (max) columns, so a table could not re-import its own export.
 MAX_CSV_IMPORT_FIELD_CHARS = 512 * 1024 * 1024
+MAX_IMPORT_RECORD_CHARS = 512 * 1024 * 1024
+MAX_CSV_IMPORT_COLUMNS = 32768
+IMPORT_READ_CHARS = 8 * 1024
+MAX_MACRO_FILE_BYTES = 8 * 1024 * 1024
+EXPORT_LOCK_TIMEOUT = 30.0
+MACRO_LOCK_TIMEOUT = 30.0
 # SQL Server import requests: rows per stacked-INSERT request, parameters per
 # request (the server's limit for parameterized requests is 2,100), and a
 # rough cap on the characters of values in one request.
@@ -194,14 +222,21 @@ def format_table(rows, headers, show_headers=True):
     return "\n".join(lines)
 
 
-def format_csv(rows, headers, show_headers=True):
+def _spreadsheet_csv_value(value, enabled):
+    if enabled and isinstance(value, str) and re.match(r"^[\s\ufeff]*[=+\-@]", value):
+        return "'" + value
+    return value
+
+
+def format_csv(rows, headers, show_headers=True, spreadsheet_safe=False):
     """Render results as CSV. None → empty field (standard CSV null representation)."""
     buf = StringIO()
     writer = csv.writer(buf)
     if show_headers:
-        writer.writerow(headers)
+        writer.writerow([_spreadsheet_csv_value(h, spreadsheet_safe) for h in headers])
     for row in rows:
-        writer.writerow(["" if c is None else _hex_encode_bytes(c) for c in row])
+        writer.writerow(["" if c is None else _hex_encode_bytes(_spreadsheet_csv_value(c, spreadsheet_safe))
+                         for c in row])
     text = buf.getvalue()
     if text.endswith("\r\n"):
         return text[:-2]
@@ -483,14 +518,14 @@ def _uses_named_params(ctx):
     return ctx.get("driver_name") == "pymssql" and _dialect(ctx) == "mssql"
 
 
-def _adapt_params(params, ctx):
+def _adapt_params(params: tuple[SqlValue, ...], ctx) -> BoundParams:
     """Match _adapt_placeholders: pymssql gets {"p0": ..., "p1": ...}."""
     if params and _uses_named_params(ctx):
         return {f"p{i}": _pymssql_param_value(value) for i, value in enumerate(params)}
     return params
 
 
-def _pymssql_param_value(value):
+def _pymssql_param_value(value: SqlValue) -> SqlValue:
     # pymssql inlines parameters into the SQL text as N'...' literals, so
     # T-SQL's backslash line continuation applies to them as well.
     if isinstance(value, str):
@@ -607,15 +642,16 @@ def _csv_export_field(text, delimiter, quote_empty):
     return text
 
 
-def _csv_export_line(row, delimiter, null_text):
+def _csv_export_line(row, delimiter, null_text, spreadsheet_safe=False):
     """Format one CSV data row like csv.writer, except that an empty string
     is written as "" so it stays distinct from NULL (written as null_text,
     unquoted; an all-NULL one-column row is therefore a blank line)."""
     fields = []
     for value in row:
         if value is None:
-            fields.append(_csv_export_field(null_text, delimiter, False))
+            fields.append(_csv_export_field(_spreadsheet_csv_value(null_text, spreadsheet_safe), delimiter, False))
         else:
+            value = _spreadsheet_csv_value(value, spreadsheet_safe)
             fields.append(_csv_export_field(str(_hex_encode_bytes(value)), delimiter, True))
     return delimiter.join(fields) + "\r\n"
 
@@ -651,23 +687,45 @@ class _RowSource:
             self._file.close()
 
 
+def _read_import_chunks(stream):
+    while chunk := stream.read(min(IMPORT_READ_CHARS, MAX_CSV_IMPORT_FIELD_CHARS + 1)):
+        yield chunk
+
+
+def _bounded_jsonl_lines(stream):
+    while line := stream.readline(MAX_IMPORT_RECORD_CHARS + 1):
+        if len(line) > MAX_IMPORT_RECORD_CHARS:
+            raise ValueError(f"JSONL record exceeds the {MAX_IMPORT_RECORD_CHARS} character limit")
+        yield line
+
+
+def _validate_json_text(text: str, label: str) -> None:
+    if re.search(r"[\ud800-\udfff]", text):
+        raise ValueError(f"{label}: unpaired Unicode surrogate")
+
+
 def _iter_csv_records(lines, delimiter):
     """Parse CSV like csv.reader (QUOTE_MINIMAL, doubled quotes) but yield
     None for an unquoted empty field and "" for a quoted one ("").
 
     csv.reader only reports that difference from Python 3.13 on, and it is
     the only way a CSV file can tell NULL apart from an empty string.
-    `lines` must come from a file opened with newline="" so line endings,
-    including those inside quoted fields, are preserved."""
+    Input may be physical lines or bounded chunks. Open files with newline=""
+    so line endings, including those inside quoted fields, are preserved."""
     limit = MAX_CSV_IMPORT_FIELD_CHARS
     field_chars = 0
+    record_chars = 0
+    specials = re.compile(f'[{re.escape(delimiter)}"\\r\\n]')
 
     def _append_field(part):
-        nonlocal field_chars
+        nonlocal field_chars, record_chars
         if field_chars + len(part) > limit:
             raise csv.Error(f"field larger than field limit ({limit})")
+        if record_chars + len(part) > MAX_IMPORT_RECORD_CHARS:
+            raise csv.Error(f"CSV record exceeds the {MAX_IMPORT_RECORD_CHARS} character limit")
         field.append(part)
         field_chars += len(part)
+        record_chars += len(part)
 
     def _finish(field, quoted):
         nonlocal field_chars
@@ -675,32 +733,38 @@ def _iter_csv_records(lines, delimiter):
         field_chars = 0
         return text if field or quoted else None
 
-    record = []
-    field = []
+    record: list[str | None] = []
+    field: list[str] = []
+
+    def _finish_field():
+        if len(record) >= MAX_CSV_IMPORT_COLUMNS:
+            raise csv.Error(f"CSV record exceeds the {MAX_CSV_IMPORT_COLUMNS} column limit")
+        record.append(_finish(field, quoted))
+
     quoted = False
     in_quotes = False
+    pending_quote = False
+    pending_cr = False
     for line in lines:
-        if not in_quotes and not field and not record and '"' not in line:
-            # Fast path: a whole record with no quoting on one line.
-            body = line.rstrip("\r\n")
-            if not body:
-                yield []
-                continue
-            values = body.split(delimiter)
-            if any(len(v) > limit for v in values):
-                raise csv.Error(f"field larger than field limit ({limit})")
-            yield [v if v else None for v in values]
-            continue
         i, n = 0, len(line)
         while i < n:
             ch = line[i]
+            if pending_cr:
+                pending_cr = False
+                if ch == "\n":
+                    i += 1
+                    continue
+            if pending_quote:
+                pending_quote = False
+                if ch == '"':
+                    _append_field('"')
+                    in_quotes = True
+                    i += 1
+                    continue
             if in_quotes:
                 if ch == '"':
-                    if i + 1 < n and line[i + 1] == '"':
-                        _append_field('"')
-                        i += 2
-                        continue
                     in_quotes = False
+                    pending_quote = True
                     i += 1
                 else:
                     # Copy up to the next quote in one step; large quoted
@@ -711,23 +775,27 @@ def _iter_csv_records(lines, delimiter):
                     i = end
                 continue
             if ch == delimiter:
-                record.append(_finish(field, quoted))
+                _finish_field()
                 field, quoted = [], False
             elif ch == '"' and not field and not quoted:
                 in_quotes = quoted = True
             elif ch in "\r\n":
-                if ch == "\r" and i + 1 < n and line[i + 1] == "\n":
-                    i += 1
+                pending_cr = ch == "\r"
                 if record or field or quoted:
-                    record.append(_finish(field, quoted))
+                    _finish_field()
                 yield record
                 record, field, quoted = [], [], False
+                record_chars = 0
             else:
-                _append_field(ch)
+                end = specials.search(line, i + 1)
+                end_pos = end.start() if end else n
+                _append_field(line[i:end_pos])
+                i = end_pos
+                continue
             i += 1
     # Like csv.reader (non-strict), an unterminated quoted field ends at EOF.
     if record or field or quoted:
-        record.append(_finish(field, quoted))
+        _finish_field()
         yield record
 
 
@@ -742,12 +810,14 @@ def read_csv_data(filepath, no_header, delimiter, skip, db_col_names):
     """
     f = open(filepath, newline="", encoding="utf-8-sig")  # utf-8-sig strips BOM
     try:
-        reader = _iter_csv_records(f, delimiter)
+        reader = _iter_csv_records(_read_import_chunks(f), delimiter)
 
         if no_header:
             columns = list(db_col_names)
         else:
             header_row = next(reader)
+            if not header_row:
+                raise ValueError("CSV header is empty")
             columns = [(h or "").strip() for h in header_row]
             seen = set()
             duplicates = []
@@ -780,7 +850,6 @@ def read_csv_data(filepath, no_header, delimiter, skip, db_col_names):
                     yield tuple(values)
                 else:
                     yield {
-                        "__row__": tuple(values),
                         "__row_len__": len(values),
                         "__data__": dict(zip(columns, values)),
                     }
@@ -814,7 +883,7 @@ def read_json_data(filepath, skip, fmt=""):
             missing = object()
             first_obj = missing
             skipped = 0
-            for raw_line in f:
+            for raw_line in _bounded_jsonl_lines(f):
                 raw_line = raw_line.strip()
                 if not raw_line:
                     continue
@@ -838,7 +907,7 @@ def read_json_data(filepath, skip, fmt=""):
         def _gen_jsonl():
             skipped = 0
             try:
-                for raw_line in f:
+                for raw_line in _bounded_jsonl_lines(f):
                     raw_line = raw_line.strip()
                     if not raw_line:
                         continue
@@ -856,8 +925,8 @@ def read_json_data(filepath, skip, fmt=""):
         # Standard JSON array — can't stream, so cap the read the same way
         # MAX_SQL_INPUT_BYTES bounds SQL text, instead of letting json.load()
         # exhaust memory on a huge or malformed file before reporting anything.
-        with open(filepath, "rb") as f:
-            raw = f.read(MAX_JSON_ARRAY_IMPORT_BYTES + 1)
+        with open(filepath, "rb") as json_file:
+            raw = json_file.read(MAX_JSON_ARRAY_IMPORT_BYTES + 1)
         if len(raw) > MAX_JSON_ARRAY_IMPORT_BYTES:
             raise ValueError(
                 f"JSON array import exceeds the "
@@ -945,6 +1014,27 @@ def _connection_ready(ctx):
     return False
 
 
+def _verify_transaction_state(conn, ctx, reason):
+    _resync_transaction_state(conn, ctx)
+    return _require_verified_transaction_state(ctx, reason)
+
+
+def _require_verified_transaction_state(ctx, reason):
+    if ctx.get("transaction_state_verified"):
+        return True
+    ctx["connection_usable"] = False
+    print(f"Cannot verify transaction state after {reason}. Run .reconnect.",
+          file=sys.stderr)
+    return False
+
+
+def _recover_direct_query_error(conn, ctx, reason):
+    # A failed metadata/export SELECT can end the user's transaction (e.g.
+    # deadlock victim), even though it did not itself change any rows.
+    if ctx.get("transaction_depth", 0) > 0 or ctx.get("implicit_transactions"):
+        _verify_transaction_state(conn, ctx, reason)
+
+
 def _restore_autocommit(conn, ctx, reason, discard=True):
     # Discard pending work before restoring autocommit, including pymssql's
     # empty driver transaction after commit()/rollback(). DISCARD=False skips
@@ -979,8 +1069,7 @@ def _mssql_owned_work(ctx, operation):
         # nothing durable and restoring autocommit would roll everything
         # back. Leave commits to the user, as sqlcmd does.
         result = operation()
-        _resync_transaction_state(conn, ctx)
-        return result
+        return result if _verify_transaction_state(conn, ctx, "implicit transaction work") else False
     try:
         _set_autocommit(conn, ctx, False)
     except DBError as error:
@@ -1056,6 +1145,51 @@ def _validate_export_query(sql, dialect):
         raise ValueError("--query must be a read-only SELECT statement")
 
 
+def _try_file_lock(handle: BinaryIO) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@contextmanager
+def _file_lock(filepath, suffix, timeout, label) -> Iterator[None]:
+    target = Path(filepath).resolve()
+    lock_path = target.with_name(f".{target.name}{suffix}")
+    # Keep the sidecar: deleting it could give a waiting process a different
+    # inode from a new writer. Closing the handle releases the OS lock.
+    with open(lock_path, "a+b") as handle:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                _try_file_lock(handle)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EBUSY):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise OSError(errno.EBUSY, f"{label} is locked: {target}") from error
+                time.sleep(0.05)
+        yield
+
+
+def _export_file_lock(filepath):
+    return _file_lock(filepath, ".mssql-export.lock", EXPORT_LOCK_TIMEOUT, "Export target")
+
+
+def _macro_file_lock():
+    return _file_lock(MACRO_FILE, ".lock", MACRO_LOCK_TIMEOUT, "Macro file")
+
+
+def _query_cursor(conn, ctx, stream=False):
+    if stream and _dialect(ctx) == "mysql":
+        return conn.cursor(pymysql.cursors.SSCursor)
+    return conn.cursor()
+
+
 def export_data(arg, ctx):
     """
     Handle the .export dot command.
@@ -1064,7 +1198,6 @@ def export_data(arg, ctx):
     """
     if not _connection_ready(ctx):
         return
-    conn = ctx["conn"]
     dialect = _dialect(ctx)
 
     try:
@@ -1096,6 +1229,8 @@ def export_data(arg, ctx):
                    help="Rows fetched per round-trip (default: 500)")
     p.add_argument("--append",    action="store_true",
                    help="Append to existing file instead of overwriting")
+    p.add_argument("--spreadsheet-safe", action="store_true",
+                   help="Escape formula-like CSV text for spreadsheet use")
 
     try:
         opts = p.parse_args(parts)
@@ -1104,7 +1239,7 @@ def export_data(arg, ctx):
             "Usage: .export TABLE FILE [--format csv|json|jsonl] "
             "[--query SQL] [--where COND] [--columns col1,...] "
             "[--order-by EXPR] [--delimiter CHAR] [--no-header] "
-            "[--null-as STR] [--chunk N] [--append]",
+            "[--null-as STR] [--chunk N] [--append] [--spreadsheet-safe]",
             file=sys.stderr,
         )
         return
@@ -1144,6 +1279,9 @@ def export_data(arg, ctx):
             file=sys.stderr,
         )
         return
+    if opts.spreadsheet_safe and fmt != "csv":
+        print("Error: --spreadsheet-safe requires CSV output.", file=sys.stderr)
+        return
 
     # ── Normalize table name before opening anything ──────────────────────────
     # Use the same dbo default as .import so a bare table name resolves the
@@ -1160,12 +1298,27 @@ def export_data(arg, ctx):
             print(f"Error: {e}", file=sys.stderr)
             return
 
+    with ExitStack() as resources:
+        if opts.file not in ("-", "stdout"):
+            try:
+                resources.enter_context(_export_file_lock(opts.file))
+            except (OSError, ValueError) as error:
+                print(f"Error opening '{opts.file}': {error}", file=sys.stderr)
+                return
+        _export_data(opts, fmt, table_ref, ctx)
+
+
+def _export_data(opts, fmt, table_ref, ctx):
+    conn = ctx["conn"]
+    dialect = _dialect(ctx)
+    spreadsheet_safe = opts.spreadsheet_safe or ctx.get("spreadsheet_safe", False)
     # ── Open output file (or stdout) before running the query ───────────────────
     to_stdout = opts.file in ("-", "stdout")
     should_write_header = not opts.no_header
     start_offset = 0  # file position before this export wrote anything (for rollback)
     replace_target = None
     temp_output_path = None
+    out_f: IO[str]
     if to_stdout:
         out_f = sys.stdout
     else:
@@ -1173,9 +1326,8 @@ def export_data(arg, ctx):
         try:
             # newline="" on all formats: csv.writer needs it; JSON/JSONL use it
             # to keep \n line endings consistent across platforms.
-            open_kwargs = {"newline": "", "encoding": "utf-8"}
             if opts.append:
-                out_f = open(opts.file, file_mode, **open_kwargs)
+                out_f = open(opts.file, file_mode, newline="", encoding="utf-8")
             else:
                 target_path = Path(opts.file)
                 target_dir = target_path.parent if str(target_path.parent) else Path(".")
@@ -1185,9 +1337,10 @@ def export_data(arg, ctx):
                     dir=target_dir,
                     prefix=f".{target_path.name}.",
                     suffix=".tmp",
-                    **open_kwargs,
+                    newline="",
+                    encoding="utf-8",
                 )
-                out_f = tmp
+                out_f = tmp.file
                 temp_output_path = Path(tmp.name)
                 replace_target = target_path
             try:
@@ -1256,7 +1409,7 @@ def export_data(arg, ctx):
     # ── Run the query ─────────────────────────────────────────────────────────
     cur = None
     try:
-        cur = conn.cursor()
+        cur = _query_cursor(conn, ctx, stream=True)
         cur.execute(select_sql)
     except DBError as e:
         if cur is not None:
@@ -1265,6 +1418,7 @@ def export_data(arg, ctx):
             except Exception:
                 pass
         _abort(f"Query error: {e}")
+        _recover_direct_query_error(conn, ctx, "export query error")
         return
     except KeyboardInterrupt:
         # Interrupted while the query was still running server-side (a real
@@ -1323,18 +1477,19 @@ def export_data(arg, ctx):
     total   = 0
     success = False
     close_error = None
+    query_error = False
 
     try:
         if fmt == "csv":
             writer = csv.writer(out_f, delimiter=opts.delimiter)
             if should_write_header:
-                writer.writerow(headers)
+                writer.writerow([_spreadsheet_csv_value(h, spreadsheet_safe) for h in headers])
             while True:
                 chunk = cur.fetchmany(opts.chunk)
                 if not chunk:
                     break
                 for row in chunk:
-                    out_f.write(_csv_export_line(row, opts.delimiter, csv_null))
+                    out_f.write(_csv_export_line(row, opts.delimiter, csv_null, spreadsheet_safe))
                 total += len(chunk)
                 if not to_stdout:
                     print(f"\r  {total:,} rows...", end="", flush=True,
@@ -1373,32 +1528,45 @@ def export_data(arg, ctx):
 
         success = True
 
-    except (*DBError, OSError) as e:
+    except DBError + (OSError,) as e:
+        query_error = isinstance(e, DBError)
         print(f"\nExport error after {total:,} rows: {e}", file=sys.stderr)
 
     finally:
         try:
             cur.close()
+        except DBError as error:
+            # An unbuffered cursor can encounter a server error while draining
+            # unread rows after an output failure.
+            query_error = True
+            success = False
+            print(f"\nExport error closing cursor: {error}", file=sys.stderr)
+        except KeyboardInterrupt:
+            success = False
+            raise
         except Exception:
             pass
-        if not to_stdout:
-            try:
-                out_f.close()
-            except OSError as e:
-                close_error = e
-                success = False
-        if not success and temp_output_path is not None:
-            try:
-                temp_output_path.unlink()
-            except OSError:
-                pass
-        elif not success and not to_stdout:
-            # Close first: a buffered writer may flush more bytes even after
-            # a write error. Truncate by path even when close() itself fails.
-            try:
-                os.truncate(opts.file, start_offset)
-            except OSError as e:
-                print(f"\nExport error restoring '{label}': {e}", file=sys.stderr)
+        finally:
+            if not to_stdout:
+                try:
+                    out_f.close()
+                except OSError as e:
+                    close_error = e
+                    success = False
+            if not success and temp_output_path is not None:
+                try:
+                    temp_output_path.unlink()
+                except OSError:
+                    pass
+            elif not success and not to_stdout:
+                # Close first: a buffered writer may flush more bytes even after
+                # a write error. Truncate by path even when close() itself fails.
+                try:
+                    os.truncate(opts.file, start_offset)
+                except OSError as e:
+                    print(f"\nExport error restoring '{label}': {e}", file=sys.stderr)
+            if query_error:
+                _recover_direct_query_error(conn, ctx, "export fetch error")
 
     if close_error is not None:
         print(f"\nExport error closing '{label}': {close_error}", file=sys.stderr)
@@ -1406,6 +1574,7 @@ def export_data(arg, ctx):
 
     if success:
         if temp_output_path is not None:
+            assert replace_target is not None
             try:
                 os.replace(temp_output_path, replace_target)
             except OSError as e:
@@ -1562,6 +1731,7 @@ def _import_data(arg, ctx):
         "INFORMATION_SCHEMA.COLUMNS"
     )
     table_ref = _table_ref(database_name, schema_name, table_name, dialect)
+    meta_params: tuple[str, ...]
     if schema_name is None:
         # MySQL bare table name: look it up in the current database.
         schema_filter, meta_params = "DATABASE()", (table_name,)
@@ -1603,6 +1773,7 @@ def _import_data(arg, ctx):
         try: cur.close()
         except Exception: pass
         print(f"Error reading table metadata: {e}", file=sys.stderr)
+        _recover_direct_query_error(conn, ctx, "import metadata error")
         return
     if not db_cols:
         try: cur.close()
@@ -1637,6 +1808,7 @@ def _import_data(arg, ctx):
             try: cur.close()
             except Exception: pass
             print(f"Error reading foreign key metadata: {e}", file=sys.stderr)
+            _recover_direct_query_error(conn, ctx, "import foreign key metadata error")
             return
         if fk_rows and fk_rows[0][0]:
             try: cur.close()
@@ -1722,12 +1894,12 @@ def _import_data(arg, ctx):
                 f"Skipping generated column(s) {skipped}: the server computes their values.",
                 file=sys.stderr,
             )
-        if not insert_cols:
-            _close_row_source(row_gen)
-            try: cur.close()
-            except Exception: pass
-            print(f"Error: no insertable columns in {table_ref}.", file=sys.stderr)
-            return
+    if not insert_cols:
+        _close_row_source(row_gen)
+        try: cur.close()
+        except Exception: pass
+        print(f"Error: no insertable columns in {table_ref}.", file=sys.stderr)
+        return
 
     identity_cols = {row[0].lower() for row in db_cols if len(row) > 4 and row[4]}
     identity_insert = [c for c in insert_cols if c.lower() in identity_cols]
@@ -1757,7 +1929,7 @@ def _import_data(arg, ctx):
                   "xml", "tinytext", "mediumtext", "longtext", "enum", "set"}
     text_cols = {row[0].lower() for row in db_cols
                  if row[1].lower() in text_types}
-    csv_input_cols = None
+    csv_input_cols: list[str] = []
     if fmt == "csv" and not opts.no_header:
         file_col_lower = {c.lower(): c for c in file_cols}
         missing_file_cols = [c for c in insert_cols if c.lower() not in file_col_lower]
@@ -1807,7 +1979,8 @@ def _import_data(arg, ctx):
             cur.executemany(insert_sql, [_adapt_params(r, ctx) for r in rows])
             return
         rows_per_request = max(1, min(IMPORT_ROWS_PER_REQUEST, IMPORT_PARAMS_PER_REQUEST // n_cols))
-        run_count, run_params = 0, []
+        run_count = 0
+        run_params: list[BoundParams] = []
         i = 0
         while i < len(rows):
             chunk_end, chars = i, 0
@@ -1827,23 +2000,7 @@ def _import_data(arg, ctx):
             # Consecutive same-sized chunks share one statement text.
             cur.executemany(_stacked_insert_sql(run_count), run_params)
 
-    if identity_insert:
-        try:
-            cur.execute(f"SET IDENTITY_INSERT {table_ref} ON")
-        except DBError as e:
-            _close_row_source(row_gen)
-            try: cur.close()
-            except Exception: pass
-            print(f"Error enabling IDENTITY_INSERT on {table_ref}: {e}", file=sys.stderr)
-            return
-
     # ── Batch insert loop ─────────────────────────────────────────────────────
-    print(
-        f"Importing '{opts.file}' → {table_ref} "
-        f"({n_cols} columns, batch={opts.batch}) ...",
-        file=sys.stderr,
-    )
-
     t0 = time.perf_counter()
     total_inserted = 0
     total_errors   = 0
@@ -1852,6 +2009,8 @@ def _import_data(arg, ctx):
     truncated      = False
     truncate_announced = False
     warned_extra_keys = False
+    identity_cleanup_failed = False
+    identity_insert_attempted = False
     file_col_set   = set(file_cols)
     transaction_depth = ctx.get("transaction_depth", 0)
     transaction_open = transaction_depth > 0
@@ -1909,6 +2068,10 @@ def _import_data(arg, ctx):
                 # unsafe, so refresh the state and require an operator to
                 # decide whether to roll back the surrounding transaction.
                 xact_state = _resync_transaction_state(conn, ctx)
+                if not _require_verified_transaction_state(ctx, "import batch error"):
+                    raise RuntimeError(
+                        f"Cannot verify transaction state after batch error: {batch_err}"
+                    ) from batch_err
                 if opts.on_error == "skip":
                     state_text = (
                         f" (XACT_STATE={xact_state})"
@@ -1922,7 +2085,8 @@ def _import_data(arg, ctx):
                 raise RuntimeError(
                     f"Batch error ending near row {row_num}: {batch_err}"
                 ) from batch_err
-            # on_error == "skip": recreate cursor (post-error state is undefined)
+            # Only client-owned work reaches retry: explicit transactions stop
+            # above for both error policies. Recreate the post-error cursor,
             # then retry in halves to isolate bad rows: a group that inserts
             # cleanly is committed in one request, a failing group is rolled
             # back and split, and only single rows are retried on their own.
@@ -1934,15 +2098,13 @@ def _import_data(arg, ctx):
             if opts.truncate and not truncated:
                 try:
                     cur.execute(truncate_sql)
-                    if not transaction_open:
-                        conn.commit()
+                    conn.commit()
                     truncated = True
                 except DBError as truncate_err:
-                    if not transaction_open:
-                        if not _safe_rollback(conn, ctx, "truncate error"):
-                            raise RuntimeError(
-                                "Truncate error left the connection unusable"
-                            ) from truncate_err
+                    if not _safe_rollback(conn, ctx, "truncate error"):
+                        raise RuntimeError(
+                            "Truncate error left the connection unusable"
+                        ) from truncate_err
                     raise RuntimeError(f"Truncate failed: {truncate_err}") from truncate_err
 
             def _retry(group):
@@ -1950,31 +2112,27 @@ def _import_data(arg, ctx):
                 if len(group) > 1:
                     try:
                         _send_rows([r for _, r in group])
-                        if not transaction_open:
-                            conn.commit()
+                        conn.commit()
                         total_inserted += len(group)
                         return
                     except DBError as group_err:
-                        if not transaction_open:
-                            if not _safe_rollback(conn, ctx, "import retry error"):
-                                raise RuntimeError(
-                                    "Import retry error left the connection unusable"
-                                ) from group_err
+                        if not _safe_rollback(conn, ctx, "import retry error"):
+                            raise RuntimeError(
+                                "Import retry error left the connection unusable"
+                            ) from group_err
                         _reopen_cursor("retry error", group[0][0])
                     _split_retry(group)
                     return
                 abs_row, r = group[0]
                 try:
                     cur.execute(insert_sql, _adapt_params(r, ctx))
-                    if not transaction_open:
-                        conn.commit()
+                    conn.commit()
                     total_inserted += 1
                 except DBError as row_err:
-                    if not transaction_open:
-                        if not _safe_rollback(conn, ctx, "import row error"):
-                            raise RuntimeError(
-                                "Import row error left the connection unusable"
-                            ) from row_err
+                    if not _safe_rollback(conn, ctx, "import row error"):
+                        raise RuntimeError(
+                            "Import row error left the connection unusable"
+                        ) from row_err
                     _reopen_cursor("row error", abs_row)
                     total_errors += 1
                     print(f"  Skipped row {abs_row}: {row_err}", file=sys.stderr)
@@ -1995,8 +2153,7 @@ def _import_data(arg, ctx):
                 # left it inserted-but-uncommitted on the connection (same
                 # autocommit-off hazard as the whole-batch attempt above), so
                 # roll it back before the interrupt propagates.
-                if not transaction_open:
-                    _safe_rollback(conn, ctx, "import interrupted mid-row-retry")
+                _safe_rollback(conn, ctx, "import interrupted mid-row-retry")
                 raise
             return False
 
@@ -2014,24 +2171,54 @@ def _import_data(arg, ctx):
             except DBError as e:
                 print(f"Truncate failed: {e}", file=sys.stderr)
                 if transaction_open:
-                    _resync_transaction_state(conn, ctx)
+                    _verify_transaction_state(conn, ctx, "import truncate error")
                 else:
                     _safe_rollback(conn, ctx, "truncate error")
                 raise RuntimeError(f"Truncate failed: {e}") from e
 
     try:
+        if identity_insert:
+            # The server may enable this before execute() is interrupted.
+            # Arm cleanup before sending the command, including failed setup.
+            identity_insert_attempted = True
+            try:
+                cur.execute(f"SET IDENTITY_INSERT {table_ref} ON")
+            except DBError as e:
+                print(f"Error enabling IDENTITY_INSERT on {table_ref}: {e}", file=sys.stderr)
+                _recover_direct_query_error(conn, ctx, "enabling IDENTITY_INSERT")
+                return
+        print(
+            f"Importing '{opts.file}' → {table_ref} "
+            f"({n_cols} columns, batch={opts.batch}) ...",
+            file=sys.stderr,
+        )
         for row_data in row_gen:
             row_num += 1
 
-            if fmt in ("csv", "json", "jsonl"):
-                if fmt == "csv" and opts.no_header:
-                    if generated_positions and len(row_data) == len(file_cols):
-                        row_data = tuple(
-                            v for i, v in enumerate(row_data) if i not in generated_positions
+            if fmt == "csv" and opts.no_header:
+                if generated_positions and len(row_data) == len(file_cols):
+                    row_data = tuple(
+                        v for i, v in enumerate(row_data) if i not in generated_positions
+                    )
+            else:
+                if not isinstance(row_data, dict):
+                    msg = f"Row {row_num}: expected a {fmt.upper()} object/record"
+                    if opts.on_error == "abort":
+                        print(f"\nError: {msg}", file=sys.stderr)
+                        if not transaction_open:
+                            _safe_rollback(conn, ctx, "input validation error")
+                        return
+                    print(f"\n  Skipped — {msg}", file=sys.stderr)
+                    total_errors += 1
+                    continue
+                if fmt == "csv":
+                    row_len = row_data["__row_len__"]
+                    row_map = row_data["__data__"]
+                    if row_len != len(file_cols):
+                        msg = (
+                            f"Row {row_num}: expected {len(file_cols)} columns "
+                            f"from CSV header, got {row_len}"
                         )
-                else:
-                    if not isinstance(row_data, dict):
-                        msg = f"Row {row_num}: expected a {fmt.upper()} object/record"
                         if opts.on_error == "abort":
                             print(f"\nError: {msg}", file=sys.stderr)
                             if not transaction_open:
@@ -2040,54 +2227,37 @@ def _import_data(arg, ctx):
                         print(f"\n  Skipped — {msg}", file=sys.stderr)
                         total_errors += 1
                         continue
-                    if fmt == "csv":
-                        raw_row = row_data["__row__"]
-                        row_len = row_data["__row_len__"]
-                        row_map = row_data["__data__"]
-                        if row_len != len(file_cols):
-                            msg = (
-                                f"Row {row_num}: expected {len(file_cols)} columns "
-                                f"from CSV header, got {row_len}"
+                    source_cols = csv_input_cols
+                    row_data = tuple(row_map.get(c) for c in source_cols)
+                else:
+                    missing_keys = [c for c in insert_cols if c not in row_data]
+                    if missing_keys:
+                        msg = (
+                            f"Row {row_num}: missing key(s) in {fmt.upper()} record: "
+                            f"{missing_keys}"
+                        )
+                        if opts.on_error == "abort":
+                            print(f"\nError: {msg}", file=sys.stderr)
+                            if not transaction_open:
+                                _safe_rollback(conn, ctx, "input validation error")
+                            return
+                        print(f"\n  Skipped — {msg}", file=sys.stderr)
+                        total_errors += 1
+                        continue
+                    if not opts.columns and not warned_extra_keys:
+                        # Columns come from the first record, so a key it
+                        # lacked is dropped from every later record too.
+                        extra_keys = [k for k in row_data if k not in file_col_set]
+                        if extra_keys:
+                            warned_extra_keys = True
+                            print(
+                                f"\nWarning: Row {row_num} has key(s) {extra_keys} that the "
+                                "first record lacks; they are not imported. Use --columns "
+                                "to choose the columns.",
+                                file=sys.stderr,
                             )
-                            if opts.on_error == "abort":
-                                print(f"\nError: {msg}", file=sys.stderr)
-                                if not transaction_open:
-                                    _safe_rollback(conn, ctx, "input validation error")
-                                return
-                            print(f"\n  Skipped — {msg}", file=sys.stderr)
-                            total_errors += 1
-                            continue
-                        source_cols = csv_input_cols
-                        row_data = tuple(row_map.get(c) for c in source_cols)
-                    else:
-                        missing_keys = [c for c in insert_cols if c not in row_data]
-                        if missing_keys:
-                            msg = (
-                                f"Row {row_num}: missing key(s) in {fmt.upper()} record: "
-                                f"{missing_keys}"
-                            )
-                            if opts.on_error == "abort":
-                                print(f"\nError: {msg}", file=sys.stderr)
-                                if not transaction_open:
-                                    _safe_rollback(conn, ctx, "input validation error")
-                                return
-                            print(f"\n  Skipped — {msg}", file=sys.stderr)
-                            total_errors += 1
-                            continue
-                        if not opts.columns and not warned_extra_keys:
-                            # Columns come from the first record, so a key it
-                            # lacked is dropped from every later record too.
-                            extra_keys = [k for k in row_data if k not in file_col_set]
-                            if extra_keys:
-                                warned_extra_keys = True
-                                print(
-                                    f"\nWarning: Row {row_num} has key(s) {extra_keys} that the "
-                                    "first record lacks; they are not imported. Use --columns "
-                                    "to choose the columns.",
-                                    file=sys.stderr,
-                                )
-                        source_cols = insert_cols
-                        row_data = tuple(row_data.get(c) for c in source_cols)
+                    source_cols = insert_cols
+                    row_data = tuple(row_data.get(c) for c in source_cols)
 
             # Column count mismatch check
             if len(row_data) < n_cols:
@@ -2121,6 +2291,10 @@ def _import_data(arg, ctx):
             try:
                 decoded = []
                 for column, value in zip(canonical_cols, row_data):
+                    if fmt in ("json", "jsonl") and isinstance(value, (dict, list)):
+                        raise ValueError(f"Column {column}: expected a scalar JSON value")
+                    if fmt in ("json", "jsonl") and isinstance(value, str):
+                        _validate_json_text(value, f"Column {column}")
                     if fmt == "csv" and value == "" and column.lower() not in text_cols:
                         value = None
                     if (ctx.get("driver_name") == "pymssql" and isinstance(value, str)
@@ -2145,7 +2319,7 @@ def _import_data(arg, ctx):
             except ValueError as error:
                 if opts.on_error == "abort":
                     if not transaction_open:
-                        _safe_rollback(conn, ctx, "binary input validation error")
+                        _safe_rollback(conn, ctx, "input validation error")
                     print(f"\nError: Row {row_num}: {error}", file=sys.stderr)
                     return
                 total_errors += 1
@@ -2194,15 +2368,26 @@ def _import_data(arg, ctx):
         _close_row_source(row_gen)
         try: cur.close()
         except Exception: pass
-        if identity_insert:
+        if identity_insert_attempted:
             try:
                 off_cur = conn.cursor()
                 try:
                     off_cur.execute(f"SET IDENTITY_INSERT {table_ref} OFF")
                 finally:
                     off_cur.close()
-            except DBError:
-                pass  # connection lost; the setting dies with the session
+            except DBError as error:
+                identity_cleanup_failed = True
+                ctx["connection_usable"] = False
+                print(f"Error disabling IDENTITY_INSERT on {table_ref}: {error}. "
+                      "Run .reconnect before issuing more SQL.", file=sys.stderr)
+            except KeyboardInterrupt:
+                ctx["connection_usable"] = False
+                print(f"Interrupted disabling IDENTITY_INSERT on {table_ref}. "
+                      "Run .reconnect before issuing more SQL.", file=sys.stderr)
+                raise
+
+    if identity_cleanup_failed:
+        return
 
     elapsed = time.perf_counter() - t0
     rate    = total_inserted / elapsed if elapsed > 0 else 0
@@ -2236,6 +2421,7 @@ Dot commands:
       --null-as STR            Represent NULL as STR (CSV default: empty; JSON default: null)
       --chunk N                Rows fetched per round-trip (default: 500)
       --append                 Append to existing file instead of overwriting
+      --spreadsheet-safe       Escape formula-like CSV text and headers
       -                        Use - as FILE to write to stdout
   .import FILE TABLE [OPTS]  Import CSV or JSON into a table (bulk insert)
       --format csv|json|jsonl  Override auto-detection from file extension
@@ -2374,7 +2560,11 @@ def _load_macro_file():
     Raises ValueError when the file exists but is unreadable or malformed, so
     callers never overwrite a file they could not parse."""
     try:
-        raw = MACRO_FILE.read_text(encoding="utf-8")
+        with MACRO_FILE.open("rb") as source:
+            encoded = source.read(MAX_MACRO_FILE_BYTES + 1)
+        if len(encoded) > MAX_MACRO_FILE_BYTES:
+            raise ValueError(f"'{MACRO_FILE}' exceeds the {MAX_MACRO_FILE_BYTES} byte macro-file limit")
+        raw = encoded.decode("utf-8")
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as e:
@@ -2394,7 +2584,16 @@ def _load_macro_file():
             f"'{MACRO_FILE}' must be a JSON object mapping database names to "
             "objects of macro name -> SQL text"
         )
+    _validate_macro_texts(data)
     return data
+
+
+def _validate_macro_texts(data):
+    for database, macros in data.items():
+        _validate_json_text(database, "Macro database name")
+        for name, text in macros.items():
+            _validate_json_text(name, "Macro name")
+            _validate_json_text(text, "Macro SQL")
 
 
 def _load_macros(ctx):
@@ -2405,14 +2604,19 @@ def _load_macros(ctx):
 
 
 def _save_macros(data):
-    """Atomically write all databases' macros to MACRO_FILE (private to the user)."""
+    """Atomically write macros; callers must hold _macro_file_lock for updates."""
     data = {database: macros for database, macros in data.items() if macros}
+    _validate_macro_texts(data)
     directory = MACRO_FILE.parent
     fd, tmp_path = tempfile.mkstemp(prefix=".mssql_macros.", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, sort_keys=True, ensure_ascii=False)
             f.write("\n")
+            if f.tell() > MAX_MACRO_FILE_BYTES:
+                raise ValueError(f"'{MACRO_FILE}' exceeds the {MAX_MACRO_FILE_BYTES} byte macro-file limit")
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, MACRO_FILE)
     except BaseException:
         try:
@@ -2512,6 +2716,18 @@ def _input_with_prefill(prompt, text):
 def run_macro_command(arg, ctx):
     """Handle `.macro SUBCOMMAND ...`."""
     parts = arg.split(None, 1)
+    with ExitStack() as resources:
+        if parts and parts[0].lower() in ("add", "edit", "delete"):
+            try:
+                resources.enter_context(_macro_file_lock())
+            except (OSError, ValueError) as error:
+                print(f"Error locking macro file '{MACRO_FILE}': {error}", file=sys.stderr)
+                return
+        return _run_macro_command(arg, ctx)
+
+
+def _run_macro_command(arg, ctx):
+    parts = arg.split(None, 1)
     if not parts:
         print(MACRO_USAGE, file=sys.stderr)
         return
@@ -2574,7 +2790,7 @@ def run_macro_command(arg, ctx):
         macros[name] = text
         try:
             _save_macros(data)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             print(f"Error saving macros to '{MACRO_FILE}': {e}", file=sys.stderr)
             return
         print(f"Macro '{name}' {'saved' if sub == 'add' else 'updated'}.", file=sys.stderr)
@@ -2591,7 +2807,7 @@ def run_macro_command(arg, ctx):
         del macros[name]
         try:
             _save_macros(data)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             print(f"Error saving macros to '{MACRO_FILE}': {e}", file=sys.stderr)
             return
         print(f"Macro '{name}' deleted.", file=sys.stderr)
@@ -2635,6 +2851,48 @@ def run_macro_command(arg, ctx):
         execute_sql(batch, ctx)
 
 
+def _metadata_query(ctx, sql, params=(), quiet=False):
+    """Run one metadata SELECT on ctx["conn"]; return (rows, headers) or (None, None).
+
+    QUIET suppresses the error messages (tab completion must not write over
+    the prompt line) but keeps the transaction-state recovery.
+    """
+    if quiet and not ctx.get("connection_usable", True):
+        return None, None
+    if not _connection_ready(ctx):
+        return None, None
+    conn = ctx["conn"]
+    try:
+        cur = conn.cursor()
+    except DBError as e:
+        if not quiet:
+            print(f"Query error opening cursor: {e}", file=sys.stderr)
+        _recover_direct_query_error(conn, ctx, "metadata cursor error")
+        return None, None
+    query_failed = False
+    try:
+        cur.execute(_adapt_placeholders(sql, ctx), _adapt_params(params, ctx))
+        return cur.fetchall(), [d[0] for d in cur.description] if cur.description else []
+    except DBError as e:
+        query_failed = True
+        if not quiet:
+            print(f"Query error: {e}", file=sys.stderr)
+        return None, None
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        # A metadata read can open an implicit transaction, and a failed
+        # one can roll back the user's transaction under XACT_ABORT ON.
+        if query_failed:
+            _recover_direct_query_error(conn, ctx, "metadata query error")
+        elif _dialect(ctx) == "mysql":
+            _apply_mysql_transaction_status(conn, ctx)
+        elif ctx.get("implicit_transactions") or ctx.get("transaction_depth", 0) > 0:
+            _verify_transaction_state(conn, ctx, "metadata query")
+
+
 def run_dot_command(cmd_line, ctx):
     """Process a dot command. Returns True if handled, False if unknown."""
     parts = cmd_line.strip().split(None, 1)
@@ -2645,29 +2903,7 @@ def run_dot_command(cmd_line, ctx):
     dialect = _dialect(ctx)
 
     def query(sql, params=()):
-        if not _connection_ready(ctx):
-            return None, None
-        try:
-            cur = conn.cursor()
-        except DBError as e:
-            print(f"Query error opening cursor: {e}", file=sys.stderr)
-            return None, None
-        try:
-            cur.execute(_adapt_placeholders(sql, ctx), _adapt_params(params, ctx))
-            return cur.fetchall(), [d[0] for d in cur.description] if cur.description else []
-        except DBError as e:
-            print(f"Query error: {e}", file=sys.stderr)
-            return None, None
-        finally:
-            try:
-                cur.close()
-            except Exception:
-                pass
-            # A metadata read can open an implicit transaction, and a failed
-            # one can roll back the user's transaction under XACT_ABORT ON.
-            if dialect != "mysql" and (ctx.get("implicit_transactions")
-                                       or ctx.get("transaction_depth", 0) > 0):
-                _resync_transaction_state(conn, ctx)
+        return _metadata_query(ctx, sql, params)
 
     if cmd == ".help":
         print(DOT_HELP)
@@ -2701,7 +2937,7 @@ def run_dot_command(cmd_line, ctx):
                 "Usage: .export TABLE FILE [--format csv|json|jsonl] "
                 "[--query SQL] [--where COND] [--columns col1,...] "
                 "[--order-by EXPR] [--delimiter CHAR] [--no-header] "
-                "[--null-as STR] [--chunk N] [--append]",
+                "[--null-as STR] [--chunk N] [--append] [--spreadsheet-safe]",
                 file=sys.stderr,
             )
             return True
@@ -2904,7 +3140,7 @@ def run_dot_command(cmd_line, ctx):
             return True
         try:
             new_conn, new_conn_info, new_driver = _connect(conn_args)
-        except (ValueError, *DBError) as e:
+        except DBError + (ValueError,) as e:
             print(f"Reconnect failed: {e}", file=sys.stderr)
             return True
         old_conn = ctx.get("conn")
@@ -2926,6 +3162,7 @@ def run_dot_command(cmd_line, ctx):
         ctx["connection_usable"] = True
         ctx["implicit_transactions"] = False
         ctx.pop("mysql_interrupted_connection", None)
+        invalidate_completion_cache(ctx)
         print(f"Reconnected to: {new_conn_info}", file=sys.stderr)
 
     elif cmd == ".read":
@@ -2983,7 +3220,8 @@ def print_results_stream(cursor, headers, ctx):
             print(format_insert(chunk, headers, table_ref, _dialect(ctx),
                                 _insert_datetime_timespec(ctx)), file=out)
         elif mode == "csv":
-            print(format_csv(chunk, headers, show_headers=show_headers and first), file=out)
+            print(format_csv(chunk, headers, show_headers=show_headers and first,
+                             spreadsheet_safe=ctx.get("spreadsheet_safe", False)), file=out)
         else:  # line
             print(format_line(chunk, headers), file=out)
         first = False
@@ -2994,7 +3232,8 @@ def print_results_stream(cursor, headers, ctx):
         if mode == "insert":
             print(format_insert([], headers, table_ref, _dialect(ctx)), file=out)
         elif mode == "csv":
-            print(format_csv([], headers, show_headers=show_headers), file=out)
+            print(format_csv([], headers, show_headers=show_headers,
+                             spreadsheet_safe=ctx.get("spreadsheet_safe", False)), file=out)
         else:
             print(format_line([], headers), file=out)
 
@@ -3022,9 +3261,11 @@ def print_results(rows, headers, ctx):
         return
 
     # table and csv support header suppression; other modes embed headers in their structure
-    if mode in ("table", "csv"):
-        formatter = FORMATTERS[mode]
-        print(formatter(rows, headers, show_headers=show_headers), file=out)
+    if mode == "csv":
+        print(format_csv(rows, headers, show_headers=show_headers,
+                         spreadsheet_safe=ctx.get("spreadsheet_safe", False)), file=out)
+    elif mode == "table":
+        print(format_table(rows, headers, show_headers=show_headers), file=out)
     else:
         formatter = FORMATTERS.get(mode, format_table)
         print(formatter(rows, headers), file=out)
@@ -3063,7 +3304,7 @@ def _mysql_kill_running_query(ctx):
         return False
     try:
         side_conn, _, _ = _connect_mysql(conn_args)
-    except (ValueError, *DBError) as e:
+    except DBError + (ValueError,) as e:
         # Say why (messages never contain secrets): without it the operator
         # can't tell that e.g. the password or key file has gone missing.
         print(f"Cannot open a connection to cancel the query: {e}", file=sys.stderr)
@@ -3199,11 +3440,6 @@ def _resync_transaction_state(conn, ctx):
     return None
 
 
-def _resync_transaction_depth(conn, ctx):
-    """Backward-compatible wrapper for callers that need only @@TRANCOUNT."""
-    _resync_transaction_state(conn, ctx)
-
-
 # Statements SQL Server refuses inside a user transaction, matched as
 # consecutive words anywhere in a batch (so "IF ... CREATE DATABASE" counts).
 _NO_TRANSACTION_WORDS = {"BACKUP", "RESTORE", "RECONFIGURE"}
@@ -3214,7 +3450,7 @@ _NO_TRANSACTION_PAIRS = {
 } | {("ALTER", "SERVER"), ("DBCC", "SHRINKDATABASE"), ("DBCC", "SHRINKFILE")}
 # Batches that inspect or change the session's own transaction state must not
 # run inside the tool's driver transaction, which would show up in them.
-_SESSION_TRANSACTION_WORDS = {"TRANCOUNT", "XACT_STATE", "IMPLICIT_TRANSACTIONS", "ANSI_DEFAULTS"}
+_SESSION_TRANSACTION_WORDS = {"@@TRANCOUNT", "XACT_STATE", "IMPLICIT_TRANSACTIONS", "ANSI_DEFAULTS"}
 _IMPLICIT_TRANSACTION_WORDS = {"IMPLICIT_TRANSACTIONS", "ANSI_DEFAULTS"}
 
 
@@ -3244,13 +3480,20 @@ def _refresh_implicit_transactions(sql, ctx):
             rows = cur.fetchall()
         finally:
             cur.close()
-    except DBError:
+    except DBError as error:
+        ctx["connection_usable"] = False
+        print(f"Cannot verify implicit transaction settings: {error}. "
+              "Run .reconnect.", file=sys.stderr)
         return
-    if rows:
-        ctx["implicit_transactions"] = bool(rows[0][0])
+    if not rows:
+        ctx["connection_usable"] = False
+        print("Cannot verify implicit transaction settings: no rows returned. "
+              "Run .reconnect.", file=sys.stderr)
+        return
+    ctx["implicit_transactions"] = bool(rows[0][0])
     # Even if the batch ended with the option OFF, a transaction it opened
     # while the option was ON is still open.
-    _resync_transaction_state(ctx["conn"], ctx)
+    _verify_transaction_state(ctx["conn"], ctx, "checking implicit transaction settings")
 
 
 def execute_sql(sql, ctx):
@@ -3259,6 +3502,9 @@ def execute_sql(sql, ctx):
         return True
     if not _connection_ready(ctx):
         return False
+    if "completion_cache" in ctx and _COMPLETION_INVALIDATING_RE.search(sql):
+        # DDL or USE may change the names tab completion offers.
+        invalidate_completion_cache(ctx)
     if ctx.get("driver_name") not in ("pymssql", "pyodbc"):
         return _execute_sql(sql, ctx)
     if ctx.get("driver_name") == "pymssql" and "\x00" in sql:
@@ -3273,82 +3519,84 @@ def execute_sql(sql, ctx):
         return False
     if ctx.get("implicit_transactions"):
         # Dot-command metadata queries may have opened an implicit transaction.
-        _resync_transaction_state(ctx["conn"], ctx)
+        if not _verify_transaction_state(ctx["conn"], ctx, "checking implicit transaction"):
+            return False
     try:
         if (ctx.get("transaction_depth", 0) <= 0
                 and not ctx.get("implicit_transactions")
                 and not _transaction_control_flags(sql, ctx.get("savepoints", set()))["has_control"]
                 and not _requires_autocommit(sql)):
-            return _mssql_owned_work(ctx, lambda: _execute_sql(sql, ctx))
-        return _execute_sql(sql, ctx)
+            result = _mssql_owned_work(ctx, lambda: _execute_sql(sql, ctx))
+        else:
+            result = _execute_sql(sql, ctx)
     finally:
         # Also after an output error: the batch's SET already ran server-side.
         _refresh_implicit_transactions(sql, ctx)
+    return result if ctx.get("connection_usable", True) else False
 
 
 def _execute_sql(sql, ctx):
     sql = sql.strip()
-    if not sql:
-        return True
 
     conn = ctx["conn"]
-    out = ctx.get("output", sys.stdout)
     cursor = None
     mysql = _dialect(ctx) == "mysql"
     saw_non_resultset = False
 
     try:
         t0 = time.perf_counter()
-        cursor = conn.cursor()
+        cursor = _query_cursor(conn, ctx, stream=ctx.get("mode", "table") in STREAMING_MODES)
         cursor.execute(sql)
-        txn_flags = (
-            {} if mysql  # tracked from server status instead; see below
-            else _transaction_control_flags(sql, ctx.get("savepoints", set()))
-        )
-        txn_ops = txn_flags.get("ops", [])
-        has_explicit_txn_control = txn_flags.get("has_control", False)
+        txn_ops: list[tuple[str, str | None]] = []
+        has_explicit_txn_control = False
+        if not mysql:  # MySQL transactions are tracked from server status.
+            txn_flags = _transaction_control_flags(sql, ctx.get("savepoints", set()))
+            txn_ops = txn_flags["ops"]
+            has_explicit_txn_control = txn_flags["has_control"]
         transaction_depth = ctx.get("transaction_depth", 0)
         transaction_open = transaction_depth > 0
 
-        # Fetch and print all result sets. A write failure here (most often
-        # a broken pipe, e.g. `| head`) must not skip the commit below: the
-        # statements in this batch already ran server-side, and closing the
-        # connection without committing would silently roll them back even
-        # though nothing reported an error for the DML itself. So catch it,
-        # let the commit/bookkeeping run as normal, then re-raise afterward.
+        # Keep consuming results after an output failure: a later fetch or
+        # nextset can still report a database error that requires rollback.
+        # If execution succeeds, commit/bookkeep before re-raising the output
+        # error so completed DML is not lost just because its output failed.
         output_error = None
-        try:
-            while True:
-                if ctx.get("driver_name") == "pyodbc":
+        while True:
+            try:
+                if ctx.get("driver_name") == "pyodbc" and output_error is None:
                     # pyodbc resets cursor.messages per result set; a trailing
                     # PRINT arrives as its own (column-less) result set.
                     _print_odbc_messages(cursor)
                 if cursor.description:
-                    headers = [d[0] for d in cursor.description]
-                    if ctx.get("mode", "table") in STREAMING_MODES:
-                        # Row-independent modes stream in chunks so large result
-                        # sets are never fully materialized in memory.
-                        print_results_stream(cursor, headers, ctx)
-                    else:
-                        rows = cursor.fetchall()
-                        print_results(rows, headers, ctx)
+                    if output_error is None:
+                        headers = [d[0] for d in cursor.description]
+                        if ctx.get("mode", "table") in STREAMING_MODES:
+                            # Row-independent modes stream in chunks so large result
+                            # sets are never fully materialized in memory.
+                            print_results_stream(cursor, headers, ctx)
+                        else:
+                            rows = cursor.fetchall()
+                            print_results(rows, headers, ctx)
                 else:
                     # DML/DDL
                     saw_non_resultset = True
                     affected = cursor.rowcount
-                    if affected >= 0 and ctx.get("rowcount", True):
+                    if output_error is None and affected >= 0 and ctx.get("rowcount", True):
                         print(f"({affected} row{'s' if affected != 1 else ''} affected)", file=sys.stderr)
-
-                if not cursor.nextset():
-                    break
-        except (OSError, ResultFormatError) as e:
-            output_error = e
+            except (OSError, ResultFormatError) as e:
+                output_error = e
+            if output_error is not None and cursor.description:
+                while cursor.fetchmany(RESULT_CHUNK_ROWS):
+                    pass
+            if not cursor.nextset():
+                break
 
         if mysql:
             # Server-side autocommit already committed anything outside an
             # explicit transaction; just pick up the resulting state.
             if not _apply_mysql_transaction_status(conn, ctx):
-                _resync_transaction_state(conn, ctx)
+                if not _verify_transaction_state(conn, ctx, "SQL execution"):
+                    return False
         else:
             # Commit whenever this tool owns the transaction, not just when
             # the batch looks like a data change: pymssql hides the rowcount
@@ -3382,8 +3630,6 @@ def _execute_sql(sql, ctx):
                     savepoints.clear()
                 elif op == "save" and name and transaction_depth > 0:
                     savepoints.add(name)
-                elif op == "rollback_to_savepoint":
-                    pass
             ctx["transaction_depth"] = transaction_depth
             ctx["transaction_open"] = transaction_depth > 0
             if transaction_depth == 0:
@@ -3475,8 +3721,8 @@ def _scan_sql_line_state(line, block_comment_depth=0, in_string=False, in_double
     """Update simple T-SQL (or MySQL) lexical state for one line and emit parser tokens.
 
     Also tracks last_code_char: the last non-whitespace character seen outside
-    any quoting or comment context.  Used by _ends_with_statement_terminator and
-    interactive_loop to detect a trailing semicolon without a separate scan pass.
+    any quoting or comment context. Used by interactive_loop to detect a
+    trailing semicolon without a separate scan pass.
 
     With dialect="mysql": backslash escapes the next character inside '...'
     and "..." strings, `backticks` (not [brackets]) quote identifiers, "#"
@@ -3485,6 +3731,7 @@ def _scan_sql_line_state(line, block_comment_depth=0, in_string=False, in_double
     """
     mysql = dialect == "mysql"
     ident_open, ident_close = IDENTIFIER_QUOTES[dialect]
+    identifier_chars = "_@$" if mysql else "_@#$"
     i = 0
     tokens = []
     while i < len(line):
@@ -3575,10 +3822,12 @@ def _scan_sql_line_state(line, block_comment_depth=0, in_string=False, in_double
             last_code_char = ch
             i += 1
             continue
-        if ch.isalpha() or ch == "_":
+        if ch.isalpha() or ch in identifier_chars:
             start = i
             i += 1
-            while i < len(line) and (line[i].isalnum() or line[i] == "_"):
+            # Prefixes and identifier characters must stay attached: @commit,
+            # #rollback and account$backup are identifiers, not SQL controls.
+            while i < len(line) and (line[i].isalnum() or line[i] in identifier_chars):
                 i += 1
             tokens.append(line[start:i].upper())
             last_code_char = line[i - 1]
@@ -3590,21 +3839,16 @@ def _scan_sql_line_state(line, block_comment_depth=0, in_string=False, in_double
     return block_comment_depth, in_string, in_double_quote, tokens, last_code_char, in_identifier
 
 
-def _transaction_control_flags(sql_text, known_savepoints=None):
-    """Count explicit transaction-control statements outside strings/comments."""
+def _transaction_control_flags(sql_text: str, known_savepoints: set[str] | None = None) -> TransactionFlags:
+    """Identify explicit transaction-control operations outside strings/comments."""
     block_comment_depth = 0
     in_string = False
     in_double_quote = False
     in_identifier = False
-    raw_tokens = []
+    raw_tokens: list[str] = []
     simple_txn_line_indices = set()
     savepoint_names = set(known_savepoints or ())
-    flags = {
-        "begin": 0,
-        "commit": 0,
-        "rollback": 0,
-        "rollback_to_savepoint": 0,
-        "save": 0,
+    flags: TransactionFlags = {
         "ops": [],
         "has_control": False,
     }
@@ -3620,7 +3864,6 @@ def _transaction_control_flags(sql_text, known_savepoints=None):
         raw_tokens.extend(line_tokens)
 
     if _is_module_definition_tokens(raw_tokens):
-        flags["savepoint_names"] = savepoint_names
         return flags
 
     # Strip ";" separators into a clean word list, recording which words begin a
@@ -3630,7 +3873,7 @@ def _transaction_control_flags(sql_text, known_savepoints=None):
     # exceptions are "KEYWORD = expr" alias forms (a syntax error the server
     # rejects before running anything, so they must not move the depth) and
     # ALTER DATABASE's "WITH ROLLBACK IMMEDIATE | AFTER n" termination option.
-    tokens = []
+    tokens: list[str] = []
     stmt_initial = []
     eq_after = set()  # indexes into tokens of words directly followed by "="
     prev_was_separator = True
@@ -3683,7 +3926,6 @@ def _transaction_control_flags(sql_text, known_savepoints=None):
             current_stmt_has_select = False
         prev_was_separator = False
 
-    saw_begin_transaction = False
     transaction_names = set()
     control_words = {"BEGIN", "COMMIT", "ROLLBACK", "SAVE"}
 
@@ -3702,7 +3944,6 @@ def _transaction_control_flags(sql_text, known_savepoints=None):
         is_statement = stmt_initial[i] or not _is_alias(i)
         if token == "COMMIT" and is_statement:
             flags["has_control"] = True
-            flags["commit"] += 1
             flags["ops"].append(("commit", None))
         if token == "ROLLBACK" and is_statement and (stmt_initial[i] or prev != "WITH"):
             flags["has_control"] = True
@@ -3710,18 +3951,14 @@ def _transaction_control_flags(sql_text, known_savepoints=None):
                 rollback_target = nxt2
                 if rollback_target and rollback_target not in ("TRAN", "TRANSACTION", "WORK"):
                     if rollback_target in transaction_names:
-                        flags["rollback"] += 1
                         flags["ops"].append(("rollback", rollback_target))
                     elif rollback_target in savepoint_names:
-                        flags["rollback_to_savepoint"] += 1
                         flags["ops"].append(("rollback_to_savepoint", rollback_target))
                     # Unknown name: SQL Server rejects it and keeps the transaction
                     # open, so don't update depth tracking as if it succeeded.
                 else:
-                    flags["rollback"] += 1
                     flags["ops"].append(("rollback", None))
             else:
-                flags["rollback"] += 1
                 flags["ops"].append(("rollback", None))
         begins_transaction = (
             token == "BEGIN"
@@ -3733,30 +3970,19 @@ def _transaction_control_flags(sql_text, known_savepoints=None):
         )
         if begins_transaction:
             flags["has_control"] = True
-            flags["begin"] += 1
             flags["ops"].append(("begin", None))
-            saw_begin_transaction = True
             name_token = nxt3 if nxt == "DISTRIBUTED" else nxt2
-            mark_token = tokens[i + 4] if nxt == "DISTRIBUTED" and i + 4 < len(tokens) else nxt3
             name_idx = (i + 3) if nxt == "DISTRIBUTED" else (i + 2)
             name_is_new_stmt = name_idx < len(stmt_initial) and stmt_initial[name_idx]
             if (name_token and not name_is_new_stmt
                     and name_token not in ("TRAN", "TRANSACTION", "WITH", "MARK")
                     and name_token not in control_words):
                 transaction_names.add(name_token)
-            elif name_token == "WITH" and mark_token == "MARK":
-                saw_begin_transaction = False
         if token == "SAVE" and is_statement and nxt in ("TRAN", "TRANSACTION"):
             flags["has_control"] = True
-            flags["save"] += 1
             flags["ops"].append(("save", nxt2 if nxt2 else None))
             if nxt2 and nxt2 not in ("TRAN", "TRANSACTION"):
                 savepoint_names.add(nxt2)
-        elif saw_begin_transaction and token not in ("TRAN", "TRANSACTION"):
-            if not stmt_initial[i] and token not in ("WITH", "MARK") and token not in control_words:
-                transaction_names.add(token)
-            saw_begin_transaction = False
-    flags["savepoint_names"] = savepoint_names
     return flags
 
 
@@ -3827,7 +4053,7 @@ def _sql_parser_tokens(sql_text, dialect="mssql"):
     in_string = False
     in_double_quote = False
     in_identifier = False
-    tokens = []
+    tokens: list[str] = []
     for line in _sql_lines(sql_text):
         block_comment_depth, in_string, in_double_quote, line_tokens, _, in_identifier = _scan_sql_line_state(
             line, block_comment_depth, in_string, in_double_quote, dialect=dialect,
@@ -3916,7 +4142,7 @@ def split_batches(sql_text, dialect="mssql"):
     Lines inside a batch keep their original terminators so CR/CRLF inside
     string literals reach the server unchanged."""
     batches = []
-    current = []
+    current: list[str] = []
     block_comment_depth = 0
     in_string = False
     in_double_quote = False
@@ -3949,14 +4175,6 @@ def split_batches(sql_text, dialect="mssql"):
     if remaining:
         batches.append(remaining)
     return batches
-
-
-def _ends_with_statement_terminator(lines, dialect="mssql"):
-    """Return True when the buffered SQL ends with a real statement terminator."""
-    bcd, is_, idq, lcc, ident = 0, False, False, "", False
-    for line in lines:
-        bcd, is_, idq, _, lcc, ident = _scan_sql_line_state(line, bcd, is_, idq, lcc, dialect, ident)
-    return not (bcd or is_ or idq or ident) and lcc == ";"
 
 
 def _script_path(filepath):
@@ -3997,6 +4215,364 @@ def execute_file(filepath, ctx):
 
 
 # ── Interactive REPL ───────────────────────────────────────────────────────────
+
+# ── SQL tab completion ─────────────────────────────────────────────────────────
+
+# Keywords after which the next word names a table.
+_COMPLETION_TABLE_KEYWORDS = {"FROM", "JOIN", "INTO", "UPDATE", "TABLE", "DESCRIBE", "TRUNCATE"}
+
+# Words that end a table reference, so they are never taken as its alias.
+_COMPLETION_NON_ALIAS_WORDS = {
+    "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "NATURAL",
+    "STRAIGHT_JOIN", "ON", "USING", "GROUP", "ORDER", "HAVING", "SET", "UNION",
+    "EXCEPT", "INTERSECT", "WITH", "OUTPUT", "VALUES", "SELECT", "LIMIT", "OFFSET",
+    "FETCH", "OPTION", "FOR", "APPLY", "PIVOT", "UNPIVOT", "TABLESAMPLE", "WINDOW",
+    "INTO", "FROM", "DEFAULT", "WHEN", "THEN", "ELSE", "END", "AS", "PARTITION",
+    "LOCK", "RETURNING", "DUPLICATE",
+}
+
+# Clause keywords that decide whether a word after "," is a table or a column.
+_COMPLETION_CLAUSE_KEYWORDS = {
+    "SELECT", "FROM", "WHERE", "SET", "ON", "BY", "HAVING", "VALUES", "INTO",
+    "UPDATE", "JOIN", "USING", "LIMIT", "RETURNING",
+}
+
+# Statements that can change the table/column names the completer has cached.
+_COMPLETION_INVALIDATING_RE = re.compile(
+    r"\b(?:CREATE|ALTER|DROP|RENAME|SP_RENAME|USE|SELECT\s+.*\bINTO)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_SIMPLE_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def _completion_token_re(dialect):
+    """Token regex for completion; the open_* groups match unterminated
+    strings, quoted identifiers, and block comments running to end of text."""
+    if dialect == "mysql":
+        ident = r"`(?:[^`]|``)*`|[A-Za-z_$][\w$]*"
+        string = r"'(?:\\.|''|[^'\\])*'|\"(?:\\.|\"\"|[^\"\\])*\""
+        open_string = r"'(?:\\.|''|[^'\\])*\\?\Z|\"(?:\\.|\"\"|[^\"\\])*\\?\Z"
+        open_ident = r"`(?:[^`]|``)*\Z"
+        comment = r"--(?=\s|\Z)[^\n]*|\#[^\n]*|/\*.*?\*/"
+    else:
+        ident = r"\[(?:[^\]]|\]\])*\]|\"(?:[^\"]|\"\")*\"|[A-Za-z_@\#$][\w@\#$]*"
+        string = r"N?'(?:[^']|'')*'"
+        open_string = r"N?'(?:[^']|'')*\Z"
+        open_ident = r"\[(?:[^\]]|\]\])*\Z|\"(?:[^\"]|\"\")*\Z"
+        comment = r"--[^\n]*|/\*.*?\*/"
+    return re.compile(
+        rf"(?P<ws>\s+)|(?P<comment>{comment})|(?P<open_comment>/\*.*\Z)"
+        rf"|(?P<string>{string})|(?P<open_string>{open_string})"
+        rf"|(?P<name>(?:{ident})(?:\.(?:{ident}))*)|(?P<open_ident>{open_ident})"
+        rf"|(?P<punct>.)",
+        re.DOTALL,
+    )
+
+
+def _completion_tokens(sql, dialect="mssql"):
+    """Tokenize SQL for completion: ("name", [parts]) and ("punct", char) tuples.
+
+    Strings and comments are dropped. Name parts are unquoted; a bare
+    keyword is a one-part name and is compared upper-cased by callers.
+    """
+    tokens = []
+    for m in _completion_token_re(dialect).finditer(sql):
+        kind = m.lastgroup
+        if kind == "name":
+            tokens.append(("name", [
+                _normalize_identifier_part(p, dialect) if not p.startswith('"')
+                else p[1:-1].replace('""', '"')
+                for p in _split_identifier_parts(m.group(), dialect)
+            ]))
+        elif kind == "punct":
+            tokens.append(("punct", m.group()))
+    return tokens
+
+
+def _token_word(token):
+    """Upper-cased keyword for a one-part name token, else None."""
+    if token[0] == "name" and len(token[1]) == 1:
+        return token[1][0].upper()
+    return None
+
+
+def _completion_table_refs(tokens):
+    """Return [(parts, alias)] for tables named after FROM/JOIN/UPDATE/INTO."""
+    refs = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        word = _token_word(tokens[i])
+        i += 1
+        if word not in ("FROM", "JOIN", "UPDATE", "INTO", "TABLE"):
+            continue
+        # A FROM list may name several tables separated by commas.
+        while i < n and tokens[i][0] == "name":
+            parts = tokens[i][1]
+            if _token_word(tokens[i]) in _COMPLETION_NON_ALIAS_WORDS:
+                break
+            i += 1
+            alias = None
+            if i < n and _token_word(tokens[i]) == "AS":
+                i += 1
+            if i < n and tokens[i][0] == "name" and len(tokens[i][1]) == 1 \
+                    and _token_word(tokens[i]) not in _COMPLETION_NON_ALIAS_WORDS:
+                alias = tokens[i][1][0]
+                i += 1
+            refs.append((parts, alias))
+            if word in ("FROM",) and i < n and tokens[i] == ("punct", ","):
+                i += 1
+                continue
+            break
+    return refs
+
+
+def _completion_wants_table(tokens):
+    """True when the word being typed after TOKENS should name a table."""
+    if not tokens:
+        return False
+    if _token_word(tokens[-1]) in _COMPLETION_TABLE_KEYWORDS:
+        return True
+    if tokens[-1] != ("punct", ","):
+        return False
+    # After a comma: a table only when the nearest clause at this paren
+    # depth is FROM ("FROM a, |"), not SELECT/WHERE/ORDER BY/...
+    depth = 0
+    for token in reversed(tokens[:-1]):
+        if token == ("punct", ")"):
+            depth += 1
+        elif token == ("punct", "("):
+            if depth == 0:
+                return False
+            depth -= 1
+        elif depth == 0:
+            word = _token_word(token)
+            if word in _COMPLETION_CLAUSE_KEYWORDS:
+                return word == "FROM"
+    return False
+
+
+def _current_statement(before, after, dialect):
+    """Trim BEFORE/AFTER the cursor to the statement containing the cursor."""
+    before_tokens = _completion_tokens(before, dialect)
+    after_tokens = _completion_tokens(after, dialect)
+    for i in range(len(before_tokens) - 1, -1, -1):
+        if before_tokens[i] == ("punct", ";"):
+            before_tokens = before_tokens[i + 1:]
+            break
+    for i, token in enumerate(after_tokens):
+        if token == ("punct", ";"):
+            after_tokens = after_tokens[:i]
+            break
+    return before_tokens, after_tokens
+
+
+def _completion_cursor_state(text, dialect):
+    """Classify the end of TEXT: "code", "literal" (inside a string or
+    comment), or "open_ident" (inside an unterminated [name / `name)."""
+    last = None
+    for last in _completion_token_re(dialect).finditer(text):
+        pass
+    if last is None:
+        return "code"
+    kind = last.lastgroup
+    if kind in ("open_string", "open_comment"):
+        return "literal"
+    if kind == "comment" and last.end() == len(text) and not last.group().startswith("/*"):
+        return "literal"
+    if kind == "open_ident":
+        return "open_ident"
+    return "code"
+
+
+def invalidate_completion_cache(ctx):
+    """Forget cached table/column names (after DDL, USE, or .reconnect)."""
+    ctx.pop("completion_cache", None)
+
+
+def _completion_cache(ctx):
+    cache = ctx.get("completion_cache")
+    if cache is None:
+        cache = ctx["completion_cache"] = {
+            "tables": None, "default_schema": None, "schema_tables": {}, "columns": {},
+        }
+    return cache
+
+
+def _completion_query(ctx, sql, params=()):
+    if ctx.get("conn") is None:
+        return None
+    rows, _ = _metadata_query(ctx, sql, params, quiet=True)
+    return rows
+
+
+def _completion_tables(ctx):
+    """Return [(schema, table)] for the current database plus its default schema.
+
+    Failures are not cached, so the next Tab press retries.
+    """
+    cache = _completion_cache(ctx)
+    if cache["tables"] is None:
+        if _dialect(ctx) == "mysql":
+            sql = (
+                "SELECT TABLE_SCHEMA, TABLE_NAME, DATABASE() FROM INFORMATION_SCHEMA.TABLES "
+                f"WHERE {_mysql_schema_scope('TABLE_SCHEMA')} ORDER BY TABLE_SCHEMA, TABLE_NAME"
+            )
+            fallback_default = None
+        else:
+            sql = (
+                "SELECT TABLE_SCHEMA, TABLE_NAME, SCHEMA_NAME() FROM INFORMATION_SCHEMA.TABLES "
+                "ORDER BY TABLE_SCHEMA, TABLE_NAME"
+            )
+            fallback_default = "dbo"
+        rows = _completion_query(ctx, sql)
+        if rows is None:
+            return [], fallback_default
+        cache["tables"] = [(row[0], row[1]) for row in rows]
+        cache["default_schema"] = rows[0][2] if rows and len(rows[0]) > 2 else fallback_default
+    return cache["tables"], cache["default_schema"]
+
+
+def _completion_schema_tables(ctx, schema):
+    """Return table names in SCHEMA (a MySQL database or SQL Server schema)."""
+    dialect = _dialect(ctx)
+    if dialect != "mysql":
+        tables, _ = _completion_tables(ctx)
+        return [name for s, name in tables if s is not None and s.lower() == schema.lower()]
+    cache = _completion_cache(ctx)
+    key = schema.lower()
+    if key not in cache["schema_tables"]:
+        rows = _completion_query(
+            ctx,
+            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES "
+            f"WHERE TABLE_SCHEMA = {PARAM_PLACEHOLDER} ORDER BY TABLE_NAME",
+            (schema,),
+        )
+        if rows is None:
+            return []
+        cache["schema_tables"][key] = [row[0] for row in rows]
+    return cache["schema_tables"][key]
+
+
+def _completion_columns(ctx, parts):
+    """Return column names of the table named by PARTS (unquoted name parts)."""
+    dialect = _dialect(ctx)
+    max_parts = 2 if dialect == "mysql" else 3
+    if not parts or len(parts) > max_parts or parts[-1].startswith("#"):
+        return []
+    cache = _completion_cache(ctx)
+    key = tuple(p.lower() for p in parts)
+    if key in cache["columns"]:
+        return cache["columns"][key]
+    database_name = parts[0] if len(parts) == 3 else None
+    schema = parts[-2] if len(parts) >= 2 else None
+    table = parts[-1]
+    columns_view = (
+        f"{_quote_identifier_part(database_name)}.INFORMATION_SCHEMA.COLUMNS"
+        if database_name else "INFORMATION_SCHEMA.COLUMNS"
+    )
+    where = f"WHERE TABLE_NAME = {PARAM_PLACEHOLDER}"
+    params = [table]
+    if schema is not None:
+        where += f" AND TABLE_SCHEMA = {PARAM_PLACEHOLDER}"
+        params.append(schema)
+    elif dialect == "mysql":
+        where += " AND TABLE_SCHEMA = DATABASE()"
+    else:
+        # A bare name resolves through the user's default schema, then dbo.
+        where += " AND TABLE_SCHEMA IN (SCHEMA_NAME(), 'dbo')"
+    rows = _completion_query(
+        ctx,
+        f"SELECT COLUMN_NAME FROM {columns_view} {where} ORDER BY TABLE_SCHEMA, ORDINAL_POSITION",
+        tuple(params),
+    )
+    if rows is None:
+        return []
+    columns = list(dict.fromkeys(row[0] for row in rows))
+    cache["columns"][key] = columns
+    return columns
+
+
+def _completion_table_names(ctx, partial, quote):
+    """Table candidates for an unqualified PARTIAL: bare names in the default
+    schema (current database on MySQL), plus "schema." prefixes for the rest."""
+    tables, default = _completion_tables(ctx)
+    default_l = default.lower() if default else None
+    names, schemas = [], []
+    for schema, name in tables:
+        schema_l = schema.lower() if schema is not None else None
+        if schema_l == default_l or (_dialect(ctx) != "mysql" and schema_l == "dbo"):
+            names.append(name)
+        elif schema is not None:
+            schemas.append(schema)
+    p = partial.lower()
+    out = [quote(n) for n in names if n.lower().startswith(p)]
+    out += [quote(s) + "." for s in schemas if s.lower().startswith(p)]
+    return list(dict.fromkeys(out))
+
+
+def sql_completion_candidates(ctx, line, begidx, endidx, prior_lines=(), keywords=()):
+    """Return tab-completion candidates for the word LINE[BEGIDX:ENDIDX].
+
+    PRIOR_LINES are earlier lines of the statement being typed. Table names
+    follow FROM/JOIN/INTO/UPDATE/TABLE (and "," in a FROM list); elsewhere
+    the columns of the statement's tables are offered, plus KEYWORDS. A
+    "x." prefix completes the columns of table or alias x, or the tables of
+    schema (MySQL: database) x. Names match case-insensitively.
+    """
+    dialect = _dialect(ctx)
+    text = line[begidx:endidx]
+    before = "\n".join(list(prior_lines) + [line[:begidx]])
+    state = _completion_cursor_state(before, dialect)
+    if state == "literal":
+        return []
+    open_q, close_q = IDENTIFIER_QUOTES[dialect]
+    if state == "open_ident":
+        # Only "[Partial" / "`Partial" — the bracket was typed right before the word.
+        if not before.endswith(open_q):
+            return []
+        before = before[:-1]
+
+        def quote(name):
+            return name.replace(close_q, close_q * 2) + close_q
+    else:
+        def quote(name):
+            return name if _SIMPLE_IDENTIFIER_RE.match(name) else _quote_identifier_part(name, dialect)
+
+    before_tokens, after_tokens = _current_statement(before, line[endidx:], dialect)
+    wants_table = _completion_wants_table(before_tokens)
+    prefix, dot, partial = text.rpartition(".")
+    p = partial.lower()
+
+    if dot:
+        if state == "open_ident" or "." in prefix:
+            return []
+        prefix_l = prefix.lower()
+        if not wants_table:
+            refs = _completion_table_refs(before_tokens + after_tokens)
+            for parts, alias in refs:
+                if (alias or parts[-1]).lower() == prefix_l or parts[-1].lower() == prefix_l:
+                    cols = _completion_columns(ctx, parts)
+                    return [f"{prefix}.{quote(c)}" for c in cols if c.lower().startswith(p)]
+        return [
+            f"{prefix}.{quote(t)}"
+            for t in _completion_schema_tables(ctx, prefix)
+            if t.lower().startswith(p)
+        ]
+
+    if wants_table:
+        return _completion_table_names(ctx, partial, quote)
+
+    columns = []
+    for parts, _alias in _completion_table_refs(before_tokens + after_tokens):
+        columns.extend(_completion_columns(ctx, parts))
+    out = [quote(c) for c in dict.fromkeys(columns) if c.lower().startswith(p)]
+    # On an empty word, list just the columns when there are any.
+    if state != "open_ident" and (text or not out):
+        out += [k for k in keywords if k.startswith(text) and k not in out]
+    return out
+
 
 if os.name == "nt":
     HISTORY_FILE = Path(os.environ.get("APPDATA", Path.home())) / "mssql_query_history.txt"
@@ -4053,16 +4629,27 @@ def setup_readline(ctx=None):
 
     # Cache the last match list — readline calls completer(text, 0), (text, 1), …
     # for each candidate, so recomputing for every state is wasteful.
-    _cache = [None, []]   # [last_text, last_matches]
+    cached_matches: list[str] = []
 
     get_line_buffer = getattr(readline, "get_line_buffer", None)
     get_begidx = getattr(readline, "get_begidx", None)
+    get_endidx = getattr(readline, "get_endidx", None)
+
+    keyword_items = SQL_KEYWORDS + [k.lower() for k in SQL_KEYWORDS]
+    # Dot commands whose Nth argument (0-based) is a table name.
+    table_arg_commands = {".schema": 0, ".columns": 0, ".export": 0, ".import": 1}
 
     def _candidates(text):
-        # After ".macro", complete subcommands, then macro names.
-        if get_line_buffer is not None and get_begidx is not None:
-            words = get_line_buffer()[:get_begidx()].split()
-            if words and words[0].lower() == ".macro":
+        if get_line_buffer is None or get_begidx is None:
+            return [c for c in completer_items if c.startswith(text)]
+        line = get_line_buffer()
+        begidx = get_begidx()
+        words = line[:begidx].split()
+        prior_lines = (ctx or {}).get("repl_buffer") or []
+        if words and words[0].startswith(".") and not prior_lines:
+            cmd = words[0].lower()
+            # After ".macro", complete subcommands, then macro names.
+            if cmd == ".macro":
                 if len(words) == 1:
                     return [c for c in MACRO_SUBCOMMANDS if c.startswith(text)]
                 if len(words) == 2 and words[1].lower() in ("delete", "edit", "use", "exec"):
@@ -4072,14 +4659,30 @@ def setup_readline(ctx=None):
                         return []
                     return sorted(n for n in names if n.startswith(text))
                 return []
-        return [c for c in completer_items if c.startswith(text)]
+            if ctx is not None and table_arg_commands.get(cmd) == len(words) - 1:
+                try:
+                    return sql_completion_candidates(ctx, "FROM " + text, 5, 5 + len(text))
+                except Exception:
+                    return []
+            return []
+        if not words and not prior_lines and text.startswith("."):
+            return [c for c in DOT_COMMANDS if c.startswith(text)]
+        if ctx is None:
+            return [c for c in keyword_items if c.startswith(text)]
+        endidx = get_endidx() if get_endidx is not None else begidx + len(text)
+        try:
+            return sql_completion_candidates(
+                ctx, line, begidx, endidx, prior_lines, keyword_items
+            )
+        except Exception:
+            # Completion must never break the prompt; fall back to keywords.
+            return [c for c in keyword_items if c.startswith(text)]
 
     def completer(text, state):
+        nonlocal cached_matches
         if state == 0:
-            _cache[0] = text
-            _cache[1] = _candidates(text)
-        matches = _cache[1]
-        return matches[state] if state < len(matches) else None
+            cached_matches = _candidates(text)
+        return cached_matches[state] if state < len(cached_matches) else None
 
     if set_completer is not None:
         set_completer(completer)
@@ -4090,6 +4693,10 @@ def setup_readline(ctx=None):
             else "tab: complete"
         )
         parse_and_bind(bind_command)
+        if "libedit" not in (readline.__doc__ or ""):
+            # Table/column names match case-insensitively; let readline
+            # compute the common prefix of mixed-case candidates the same way.
+            parse_and_bind("set completion-ignore-case on")
 
 
 def _handle_repl_interrupt(ctx):
@@ -4104,7 +4711,7 @@ def _handle_repl_interrupt(ctx):
     if _cancel_mysql_interrupt(ctx):
         return
     if conn is not None:
-        _resync_transaction_state(conn, ctx)
+        _verify_transaction_state(conn, ctx, "interruption")
 
 
 def _run_repl_action(action, ctx):
@@ -4135,7 +4742,7 @@ def interactive_loop(ctx):
     setup_readline(ctx)
     ctx["interactive"] = True
 
-    buffer = []
+    buffer: list[str] = []
     continuation = False
     block_comment_depth = 0
     in_string = False
@@ -4143,9 +4750,12 @@ def interactive_loop(ctx):
     in_identifier = False
     last_code_char = ""
 
+    ctx["repl_buffer"] = buffer  # earlier lines of the statement, for tab completion
+
     def _reset():
         nonlocal buffer, continuation, block_comment_depth, in_string, in_double_quote, last_code_char, in_identifier
         buffer = []
+        ctx["repl_buffer"] = buffer
         continuation = False
         block_comment_depth = 0
         in_string = False
@@ -4175,6 +4785,8 @@ def interactive_loop(ctx):
             known = _run_repl_action(lambda: run_dot_command(stripped, ctx), ctx)
             if known is False:
                 print(f"Unknown command '{stripped.split()[0]}'. Try .help", file=sys.stderr)
+            continue
+        if not stripped and not continuation:
             continue
 
         # Accumulate lines
@@ -4208,13 +4820,9 @@ def interactive_loop(ctx):
             _scan_sql_line_state(line, block_comment_depth, in_string, in_double_quote, last_code_char, dialect, in_identifier)
 
         # Check if the accumulated buffer ends with ;
-        combined = "\n".join(buffer).strip()
-        if not combined:
-            # All whitespace — discard to keep the buffer from accumulating blank lines
-            _reset()
-        elif not (block_comment_depth or in_string or in_double_quote or in_identifier) and last_code_char == ";":
+        if not (block_comment_depth or in_string or in_double_quote or in_identifier) and last_code_char == ";":
             # Keep terminators that SQL Server requires, for example on MERGE.
-            sql = combined
+            sql = "\n".join(buffer).strip()
             if sql:
                 try:
                     batches = split_batches(sql, dialect)
@@ -4305,7 +4913,7 @@ def _resolve_env_file_values(file_values, prefix, base_dir=None):
     """Map an env file's keys onto PREFIX_* connection settings. A
     backend-specific key (e.g. MYSQL_HOST) beats its generic DB_* alias.
     Relative paths in path settings are anchored at BASE_DIR when given."""
-    resolved = {}
+    resolved: dict[str, str] = {}
     for generic_key, suffix in ENV_FILE_GENERIC_KEYS.items():
         if generic_key in file_values:
             resolved.setdefault(f"{prefix}_{suffix}", file_values[generic_key])
@@ -4412,7 +5020,7 @@ def _fernet_decrypt(token, source, fernet_key):
 # the first read, keyed by path, so .reconnect and MySQL's KILL QUERY side
 # connection don't get an already-drained pipe. Regular files are re-read,
 # so a password rotated on disk is picked up by .reconnect.
-_ONE_SHOT_SECRET_CACHE = {}
+_ONE_SHOT_SECRET_CACHE: dict[str, bytes] = {}
 
 
 def _read_secret_file(path, source, what, max_bytes):
@@ -4716,12 +5324,13 @@ def _odbc_escape_braced(value):
     return "{" + str(value).replace("}", "}}") + "}"
 
 
-def _decode_datetimeoffset(raw):
+def _decode_datetimeoffset(raw: bytes | None) -> datetime.datetime | None:
     if raw is None:
         return None
     parts = struct.unpack("<6hI2h", raw)
     offset = datetime.timedelta(hours=parts[7], minutes=parts[8])
-    return datetime.datetime(*parts[:6], microsecond=parts[6] // 1000,
+    year, month, day, hour, minute, second = parts[:6]
+    return datetime.datetime(year, month, day, hour, minute, second, microsecond=parts[6] // 1000,
                              tzinfo=datetime.timezone(offset))
 
 
@@ -5057,6 +5666,8 @@ from --fernet-key-file, MSSQL_FERNET_KEY_FILE or MSSQL_FERNET_KEY (MYSQL_* with
                               "(datetime2/datetimeoffset) instead of truncating to milliseconds; "
                               "a legacy datetime target column rejects such values")
     out_grp.add_argument("--no-headers", action="store_true", help="Suppress column headers")
+    out_grp.add_argument("--spreadsheet-safe", action="store_true",
+                         help="Escape formula-like CSV text for spreadsheet use")
     out_grp.add_argument("--timer",   action="store_true", help="Show query execution time")
     out_grp.add_argument("--rowcount", action="store_true", help="Show row count (default on in interactive)")
     out_grp.add_argument("-o", "--output", default="", metavar="FILE", help="Write output to file")
@@ -5119,6 +5730,7 @@ from --fernet-key-file, MSSQL_FERNET_KEY_FILE or MSSQL_FERNET_KEY (MYSQL_* with
             ),
             "insert_microseconds": args.insert_microseconds,
             "headers":           not args.no_headers,
+            "spreadsheet_safe":  args.spreadsheet_safe,
             "timer":             args.timer,
             "rowcount":          args.rowcount or (not args.command and not args.file and not args.sql_file and sys.stdin.isatty()),
             "output":            out_file,
@@ -5194,7 +5806,7 @@ from --fernet-key-file, MSSQL_FERNET_KEY_FILE or MSSQL_FERNET_KEY (MYSQL_* with
             except DBError as e:
                 print(f"Error closing database connection: {e}", file=sys.stderr)
         final_out = ctx.get("output", out_file) if ctx is not None else out_file
-        if final_out is not sys.stdout:
+        if final_out is not None and final_out is not sys.stdout:
             try:
                 final_out.close()
             except OSError as e:

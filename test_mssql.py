@@ -4,17 +4,24 @@ import datetime
 import decimal
 import base64
 import io
+import itertools
 import json
 import os
 import re
 import shlex
 import struct
+import subprocess
+import time
+import errno
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from contextlib import nullcontext
 from unittest import mock
+
+import build_usage_pdf as USAGE_PDF
 
 
 FakePymssqlError = type("FakePymssqlError", (Exception,), {})
@@ -39,6 +46,7 @@ def load_mssql_module(module_name="mssql_under_test", **pymssql_attrs):
     fake_pymysql = types.SimpleNamespace(
         Error=FakePymysqlError,
         __version__="test-pymysql",
+        cursors=types.SimpleNamespace(SSCursor=type("FakeSSCursor", (), {})),
         connect=lambda **kwargs: None,
     )
 
@@ -95,6 +103,11 @@ def fake_piped_stdin(data):
 def quote_dot_arg(value):
     """Quote a path or value passed through a dot-command string."""
     return shlex.quote(str(value))
+
+
+def export_files(directory):
+    return [path for path in Path(directory).iterdir()
+            if not path.name.endswith(".mssql-export.lock")]
 
 
 def split_stacked_insert(sql, params):
@@ -173,7 +186,7 @@ class FakeConn:
     def add_output_converter(self, sql_type, converter):
         self.output_converters[sql_type] = converter
 
-    def cursor(self):
+    def cursor(self, cursor_class=None):
         return self._cursor
 
     def commit(self):
@@ -191,7 +204,7 @@ class FreshCursorConn(FakeConn):
         super().__init__(cursor=None)
         self._states_factory = states_factory
 
-    def cursor(self):
+    def cursor(self, cursor_class=None):
         return FakeCursor(self._states_factory())
 
 
@@ -272,6 +285,10 @@ class TransactionCursor:
 
     def fetchall(self):
         return self.rows
+
+    def fetchmany(self, size):
+        rows, self.rows = self.rows[:size], self.rows[size:]
+        return rows
 
     def nextset(self):
         return None
@@ -481,7 +498,7 @@ class MysqlTransactionConn(PymssqlTransactionConn):
     def open(self):
         return not self.closed
 
-    def cursor(self):
+    def cursor(self, cursor_class=None):
         if self.closed:
             raise FakePymysqlError(0, "connection closed")
         return MysqlTransactionCursor(self)
@@ -1086,6 +1103,29 @@ class MssqlRegressionTests(unittest.TestCase):
         for sql, ops in cases.items():
             with self.subTest(sql=sql):
                 self.assertEqual(MSSQL._transaction_control_flags(sql)["ops"], ops)
+
+    def test_prefixed_identifiers_do_not_disable_batch_atomicity(self):
+        prefixes = (
+            "DECLARE @commit int = 0", "DECLARE @rollback int = 0",
+            "DECLARE @backup int = 0", "DECLARE @implicit_transactions int = 0",
+            "DECLARE @ansi_defaults int = 0", "CREATE TABLE #commit (id int)",
+            "CREATE TABLE ##rollback (id int)", "SELECT account$commit FROM t",
+            "SELECT account#rollback FROM t", "SELECT trancount FROM t",
+        )
+        for driver in ("pymssql", "pyodbc"):
+            for prefix in prefixes:
+                with self.subTest(driver=driver, prefix=prefix):
+                    conn = PymssqlTransactionConn() if driver == "pymssql" else OdbcTransactionConn()
+                    ctx = self._transaction_ctx(conn=conn)
+                    ctx["driver_name"] = driver
+                    sql = prefix + "; INSERT INTO t VALUES (1); FAIL"
+                    self.assertFalse(MSSQL._transaction_control_flags(sql)["has_control"])
+                    self.assertFalse(MSSQL._requires_autocommit(sql))
+                    with mock.patch("sys.stderr", new=io.StringIO()):
+                        self.assertFalse(MSSQL.execute_sql(sql, ctx))
+                    self.assertEqual(conn.durable, [])
+                    self.assertEqual(conn.pending, [])
+                    self.assertEqual(conn.autocommit_calls, [False, True])
 
     def test_execute_sql_mid_line_begin_tran_keeps_later_work_uncommitted(self):
         ctx = self._transaction_ctx(conn=MidLineControlConn())
@@ -2494,6 +2534,147 @@ class MssqlRegressionTests(unittest.TestCase):
             MSSQL.export_data(f"dbo.users {quote_dot_arg(csv_path)} --append --format csv", ctx)
             self.assertEqual(csv_path.read_text(encoding="utf-8"), "id,name\n0,Bob\n1,Alice\n")
 
+    def test_concurrent_append_waits_for_failed_export_rollback(self):
+        child_code = r'''
+import errno, sys, time
+from pathlib import Path
+import test_mssql as t
+m = t.MSSQL
+role, directory = sys.argv[1:]
+root = Path(directory)
+original_lock = m._try_file_lock
+def attempt(handle):
+    try:
+        original_lock(handle)
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EAGAIN, errno.EBUSY):
+            (root / 'blocked').touch()
+        raise
+if role == 'ok':
+    m._try_file_lock = attempt
+class Cursor(t.FakeCursor):
+    def __init__(self):
+        super().__init__([{'description': [('id',)]}])
+        self.sent = False
+    def execute(self, sql, params=()):
+        (root / (role + '-queried')).touch()
+    def fetchmany(self, size):
+        if role == 'fail':
+            deadline = time.monotonic() + 10
+            while not (root / 'release').exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('test release timed out')
+                time.sleep(0.01)
+            raise t.FakePymssqlError('read failed')
+        if self.sent:
+            return []
+        self.sent = True
+        return [(42,)]
+m.export_data('t ' + t.quote_dot_arg(root / 'out.csv') + ' --append', {'conn': t.FakeConn(Cursor())})
+'''
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target = root / "out.csv"
+            target.write_text("id\n0\n", encoding="utf-8")
+            children = []
+            def launch(role):
+                child = subprocess.Popen([sys.executable, "-c", child_code, role, tmpdir],
+                                         cwd=Path(__file__).parent, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True)
+                children.append(child)
+                return child
+            def wait_for(name, child):
+                deadline = time.monotonic() + 5
+                while not (root / name).exists():
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        self.fail(f"Child failed to reach {name}; exit={child.poll()}")
+                    time.sleep(0.01)
+            try:
+                failing = launch("fail")
+                wait_for("fail-queried", failing)
+                succeeding = launch("ok")
+                wait_for("blocked", succeeding)
+                self.assertFalse((root / "ok-queried").exists())
+                (root / "release").touch()
+                for child in children:
+                    _, stderr = child.communicate(timeout=5)
+                    self.assertEqual(child.returncode, 0, stderr)
+                self.assertEqual(target.read_text(encoding="utf-8"), "id\n0\n42\n")
+            finally:
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=5)
+                    child.stdout.close()
+                    child.stderr.close()
+
+    def test_export_lock_timeout_and_interrupt_release_handles(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "out.csv"
+            with mock.patch.object(MSSQL, "EXPORT_LOCK_TIMEOUT", 0), \
+                 mock.patch.object(MSSQL, "_try_file_lock", side_effect=OSError(errno.EAGAIN, "busy")):
+                with self.assertRaisesRegex(OSError, "Export target is locked"):
+                    with MSSQL._export_file_lock(path):
+                        self.fail("busy lock was acquired")
+            with self.assertRaises(KeyboardInterrupt):
+                with MSSQL._export_file_lock(path):
+                    raise KeyboardInterrupt()
+            with MSSQL._export_file_lock(path):
+                pass
+
+    def test_export_lock_windows_backend_locks_first_byte(self):
+        handle = mock.Mock()
+        native = types.SimpleNamespace(LK_NBLCK=99, locking=mock.Mock())
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(sys.modules, {"msvcrt": native}):
+            MSSQL._try_file_lock(handle)
+        handle.seek.assert_called_once_with(0)
+        native.locking.assert_called_once_with(handle.fileno.return_value, 99, 1)
+
+    def test_spreadsheet_safe_csv_preserves_numbers_and_escapes_text_and_headers(self):
+        values = ["=1+1", "+1+1", "-1+1", "@SUM(1)", "\t=1", " \r\n+1", "\ufeff \t=1", "plain", -7, decimal.Decimal("-1.2"), None]
+        headers = ["=header"] + [f"c{i}" for i in range(len(values) - 1)]
+        expected = ["'=1+1", "'+1+1", "'-1+1", "'@SUM(1)", "'\t=1", "' \r\n+1", "'\ufeff \t=1", "plain", "-7", "-1.2", ""]
+        for streamed in (False, True):
+            with self.subTest(streamed=streamed):
+                out = io.StringIO(newline="")
+                ctx = {"output": out, "mode": "csv", "rowcount": False, "spreadsheet_safe": True}
+                if streamed:
+                    cursor = FakeCursor()
+                    cursor.fetchmany = mock.Mock(side_effect=[[values], []])
+                    MSSQL.print_results_stream(cursor, headers, ctx)
+                else:
+                    MSSQL.print_results([values], headers, ctx)
+                parsed = list(csv.reader(io.StringIO(out.getvalue(), newline="")))
+                self.assertEqual(parsed, [["'=header"] + headers[1:], expected])
+        raw = list(csv.reader(io.StringIO(MSSQL.format_csv([values], headers), newline="")))
+        self.assertEqual(raw[0], headers)
+        self.assertEqual(raw[1][:4], values[:4])
+
+    def test_export_spreadsheet_safe_option_and_global_setting(self):
+        for global_setting in (False, True):
+            with self.subTest(global_setting=global_setting), tempfile.TemporaryDirectory() as tmpdir:
+                cursor = FakeCursor([{"description": [("+label",)]}])
+                cursor.fetchmany = mock.Mock(side_effect=[[(None,), ("=1+1",), (-1,)], []])
+                path = Path(tmpdir) / "out.csv"
+                ctx = {"conn": FakeConn(cursor), "spreadsheet_safe": global_setting}
+                option = "" if global_setting else " --spreadsheet-safe"
+                with mock.patch("sys.stderr", new=io.StringIO()):
+                    MSSQL.export_data(f"t {quote_dot_arg(path)} --null-as '=null'" + option, ctx)
+                with path.open(newline="", encoding="utf-8") as source:
+                    self.assertEqual(list(csv.reader(source)), [["'+label"], ["'=null"], ["'=1+1"], ["-1"]])
+        cursor = FakeCursor()
+        with mock.patch("sys.stderr", new=io.StringIO()) as stderr:
+            MSSQL.export_data("t out.json --spreadsheet-safe", {"conn": FakeConn(cursor)})
+        self.assertIn("requires CSV output", stderr.getvalue())
+        self.assertEqual(cursor.executed, [])
+
+    def test_main_records_spreadsheet_safe_setting(self):
+        with mock.patch("sys.argv", ["mssql.py", "-c", "SELECT 1", "--mode", "csv", "--spreadsheet-safe"]), \
+             mock.patch.object(MSSQL, "build_connection", return_value=(FakeConn(), "test", FAKE_DRIVER)), \
+             mock.patch.object(MSSQL, "execute_sql", return_value=True) as execute:
+            MSSQL.main()
+        self.assertTrue(execute.call_args.args[1]["spreadsheet_safe"])
+
     def test_export_append_restores_original_bytes_after_final_flush_error(self):
         class FailingRawFile(io.FileIO):
             def write(self, data):
@@ -2808,7 +2989,7 @@ class MssqlRegressionTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 MSSQL.export_data(f"dbo.users {quote_dot_arg(csv_path)} --format csv", ctx)
 
-            self.assertEqual(list(Path(tmpdir).iterdir()), [])
+            self.assertEqual(export_files(tmpdir), [])
         self.assertEqual(cursor.close_count, 1)
 
     def test_export_keyboard_interrupt_during_query_preserves_append_target(self):
@@ -3083,6 +3264,37 @@ class MssqlRegressionTests(unittest.TestCase):
 
         execute_sql.assert_not_called()
 
+    def test_repl_large_statements_assemble_input_only_when_ready(self):
+        for terminator in (";", "GO 2"):
+            with self.subTest(terminator=terminator):
+                body = ["SELECT 'first", "   ", "last' AS value"] + ["-- " + "x" * 97] * 1000
+                lines = body + [terminator]
+                ctx = {"conn": FakeConn(), "output": io.StringIO()}
+                joins = 0
+                def count_joins(frame, event, arg):
+                    nonlocal joins
+                    if (event == "c_call" and getattr(arg, "__name__", None) == "join"
+                            and getattr(arg, "__self__", None) == "\n"):
+                        joins += 1
+                with mock.patch("builtins.input", side_effect=[" ", "\t"] + lines + [".mode csv", EOFError()]), \
+                     mock.patch.object(MSSQL, "setup_readline"), \
+                     mock.patch.object(MSSQL, "split_batches", side_effect=lambda sql, dialect: [sql]), \
+                     mock.patch.object(MSSQL, "execute_sql", return_value=True) as execute_sql, \
+                     mock.patch("sys.stdout", new=io.StringIO()), \
+                     mock.patch("sys.stderr", new=io.StringIO()):
+                    previous_profile = sys.getprofile()
+                    try:
+                        sys.setprofile(count_joins)
+                        MSSQL.interactive_loop(ctx)
+                    finally:
+                        sys.setprofile(previous_profile)
+                expected = "\n".join(lines if terminator == ";" else body)
+                self.assertEqual(execute_sql.call_count, 1 if terminator == ";" else 2)
+                self.assertTrue(all(call.args == (expected, ctx) for call in execute_sql.call_args_list))
+                self.assertEqual(ctx["mode"], "csv")
+                # Bound full-buffer assembly work without a machine-dependent time limit.
+                self.assertLessEqual(joins, 2)
+
     def test_interactive_loop_unknown_dot_command_goes_to_stderr(self):
         ctx = {"conn": FakeConn(), "output": io.StringIO()}
         inputs = iter([".wat", EOFError()])
@@ -3342,6 +3554,207 @@ class MssqlRegressionTests(unittest.TestCase):
             self.assertIn("must be a JSON object mapping database names", err)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), bad)
 
+    def test_macro_surrogates_report_error_and_preserve_pending_work(self):
+        path = self._macro_env()
+        ctx = self._transaction_ctx()
+        MSSQL.execute_sql("BEGIN TRAN", ctx)
+        MSSQL.execute_sql("INSERT INTO t VALUES (7)", ctx)
+        for data in ({"db": {"bad": "\ud800"}}, {"\udfff": {"good": "SELECT 1"}},
+                     {"db": {"\ud800": "SELECT 1"}}):
+            with self.subTest(data=repr(data)):
+                original = json.dumps(data).encode("ascii")
+                path.write_bytes(original)
+                _, stderr = self._macro(".macro add good SELECT 1", ctx)
+                self.assertIn("unpaired Unicode surrogate", stderr)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(ctx["conn"].pending, [7])
+                self.assertEqual(ctx["conn"].depth, 1)
+
+    def test_macro_file_read_and_write_limits_preserve_previous_file(self):
+        path = self._macro_env()
+        data = {"callsdb": {"q": "SELECT '雪'"}}
+        encoded = (json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        with mock.patch.object(MSSQL, "MAX_MACRO_FILE_BYTES", len(encoded)):
+            MSSQL._save_macros(data)
+            self.assertEqual(path.read_bytes(), encoded)
+            self.assertEqual(MSSQL._load_macro_file(), data)
+            _, stderr = self._macro(".macro add huge " + "x" * len(encoded))
+            self.assertIn("macro-file limit", stderr)
+            self.assertEqual(path.read_bytes(), encoded)
+        with mock.patch.object(MSSQL, "MAX_MACRO_FILE_BYTES", len(encoded) - 1):
+            _, stderr = self._macro(".macro list")
+            self.assertIn("macro-file limit", stderr)
+            self.assertEqual(path.read_bytes(), encoded)
+        self.assertEqual(set(path.parent.iterdir()), {path, path.with_name(f".{path.name}.lock")})
+
+    def test_macro_file_size_is_bounded_during_read(self):
+        source = io.BytesIO(b" " * 1000000)
+        read = source.read
+        sizes = []
+        def bounded_read(size=-1):
+            sizes.append(size)
+            self.assertEqual(size, 17)
+            return read(size)
+        source.read = bounded_read
+        with mock.patch.object(Path, "open", return_value=source), \
+             mock.patch.object(MSSQL, "MAX_MACRO_FILE_BYTES", 16):
+            with self.assertRaisesRegex(ValueError, "macro-file limit"):
+                MSSQL._load_macro_file()
+        self.assertEqual(sizes, [17])
+        self.assertTrue(source.closed)
+
+    def test_concurrent_macro_commands_reload_after_acquiring_lock(self):
+        child_code = r'''
+import errno, sys, time
+from pathlib import Path
+import test_mssql as t
+m = t.MSSQL
+role, directory, scenario = sys.argv[1:]
+root = Path(directory)
+m.MACRO_FILE = root / 'macros.json'
+original_lock = m._try_file_lock
+def attempt(handle):
+    try:
+        original_lock(handle)
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EAGAIN, errno.EBUSY):
+            (root / 'blocked').touch()
+        raise
+if role == 'second':
+    m._try_file_lock = attempt
+original_load = m._load_macros
+def load(ctx):
+    result = original_load(ctx)
+    (root / (role + '-loaded')).touch()
+    if role == 'first':
+        deadline = time.monotonic() + 10
+        while not (root / 'release').exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError('test release timed out')
+            time.sleep(0.01)
+    return result
+m._load_macros = load
+database = role if scenario == 'different_databases' else 'same'
+name = role if scenario == 'different_names' else 'q'
+m.run_macro_command('add ' + name + ' SELECT ' + ('1' if role == 'first' else '2'),
+                    {'database': database})
+'''
+        for scenario in ("different_names", "different_databases", "same_name"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                children = []
+
+                def launch(role):
+                    child = subprocess.Popen(
+                        [sys.executable, "-c", child_code, role, tmpdir, scenario],
+                        cwd=Path(__file__).parent, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True)
+                    children.append(child)
+                    return child
+
+                def wait_for(name, child):
+                    deadline = time.monotonic() + 5
+                    while not (root / name).exists():
+                        if child.poll() is not None or time.monotonic() >= deadline:
+                            self.fail(f"Child failed to reach {name}; exit={child.poll()}")
+                        time.sleep(0.01)
+
+                try:
+                    first = launch("first")
+                    wait_for("first-loaded", first)
+                    second = launch("second")
+                    wait_for("blocked", second)
+                    self.assertFalse((root / "second-loaded").exists())
+                    (root / "release").touch()
+                    errors = []
+                    for child in children:
+                        _, stderr = child.communicate(timeout=5)
+                        self.assertEqual(child.returncode, 0, stderr)
+                        errors.append(stderr)
+                    data = json.loads((root / "macros.json").read_text(encoding="utf-8"))
+                    if scenario == "different_names":
+                        self.assertEqual(data, {"same": {"first": "SELECT 1", "second": "SELECT 2"}})
+                    elif scenario == "different_databases":
+                        self.assertEqual(data, {"first": {"q": "SELECT 1"}, "second": {"q": "SELECT 2"}})
+                    else:
+                        self.assertEqual(data, {"same": {"q": "SELECT 1"}})
+                        self.assertIn("already exists", errors[1])
+                finally:
+                    for child in children:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait(timeout=5)
+                        child.stdout.close()
+                        child.stderr.close()
+
+    def test_macro_lock_failures_preserve_file_and_release_handles(self):
+        path = self._macro_env()
+        original = b'{"callsdb":{"q":"SELECT 1"}}'
+        path.write_bytes(original)
+        for command in ("add new SELECT 2", "edit q SELECT 2", "delete q"):
+            for failure in ("timeout", "open", "interrupt", "save"):
+                with self.subTest(command=command, failure=failure):
+                    with mock.patch("sys.stderr", new=io.StringIO()) as stderr:
+                        with mock.patch.object(MSSQL, "MACRO_LOCK_TIMEOUT", 0):
+                            if failure == "save":
+                                patcher = mock.patch.object(MSSQL, "_save_macros", side_effect=OSError("disk full"))
+                            else:
+                                error = (KeyboardInterrupt() if failure == "interrupt" else
+                                         OSError(errno.EAGAIN if failure == "timeout" else errno.EIO, "lock failed"))
+                                patcher = mock.patch.object(MSSQL, "_try_file_lock", side_effect=error)
+                            with patcher:
+                                if failure == "interrupt":
+                                    with self.assertRaises(KeyboardInterrupt):
+                                        MSSQL.run_macro_command(command, self._macro_ctx())
+                                else:
+                                    MSSQL.run_macro_command(command, self._macro_ctx())
+                        if failure != "interrupt":
+                            self.assertIn("Error", stderr.getvalue())
+                        self.assertEqual(path.read_bytes(), original)
+                        with MSSQL._macro_file_lock():
+                            pass
+
+    def test_macro_atomic_save_preserves_original_on_write_sync_or_replace_failure(self):
+        path = self._macro_env()
+        original = b'{"callsdb":{"old":"SELECT 1"}}'
+        real_dump = json.dump
+        real_replace = os.replace
+        for failure in ("write", "sync", "replace", None):
+            with self.subTest(failure=failure):
+                path.write_bytes(original)
+                events = []
+                def dump(data, stream, **kwargs):
+                    self.assertEqual(path.read_bytes(), original)
+                    events.append("write")
+                    if failure == "write":
+                        stream.write('{"partial":')
+                        raise OSError("write failed")
+                    return real_dump(data, stream, **kwargs)
+                def sync(fd):
+                    events.append("sync")
+                    self.assertEqual(path.read_bytes(), original)
+                    if failure == "sync":
+                        raise OSError("sync failed")
+                def replace(source, target):
+                    events.append("replace")
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(json.loads(Path(source).read_text()), {"callsdb": {"new": "SELECT 2"}})
+                    if failure == "replace":
+                        raise OSError("replace failed")
+                    return real_replace(source, target)
+                with mock.patch.object(MSSQL.json, "dump", side_effect=dump), \
+                     mock.patch.object(MSSQL.os, "fsync", side_effect=sync), \
+                     mock.patch.object(MSSQL.os, "replace", side_effect=replace):
+                    if failure:
+                        with self.assertRaisesRegex(OSError, failure + " failed"):
+                            MSSQL._save_macros({"callsdb": {"new": "SELECT 2"}})
+                        self.assertEqual(path.read_bytes(), original)
+                    else:
+                        MSSQL._save_macros({"callsdb": {"new": "SELECT 2"}})
+                        self.assertEqual(json.loads(path.read_text()), {"callsdb": {"new": "SELECT 2"}})
+                        self.assertEqual(events, ["write", "sync", "replace"])
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_reconnect_updates_macro_database(self):
         ctx = self._macro_ctx("old", conn_args=object())
         new_driver = {"name": "pymssql", "version": "x", "paramstyle": "format",
@@ -3375,8 +3788,18 @@ class MssqlRegressionTests(unittest.TestCase):
 
     def test_statement_terminator_ignores_nested_block_comment_semicolon(self):
         lines = ["/* outer", "/* inner */", ";", "*/", "SELECT 1;"]
-        self.assertTrue(MSSQL._ends_with_statement_terminator(lines))
-        self.assertFalse(MSSQL._ends_with_statement_terminator(lines[:-1]))
+        for source in (lines, lines[:-1]):
+            with self.subTest(source=source):
+                ctx = {"conn": FakeConn()}
+                with mock.patch("builtins.input", side_effect=source + [EOFError()]), \
+                     mock.patch.object(MSSQL, "setup_readline"), \
+                     mock.patch.object(MSSQL, "execute_sql", return_value=True) as execute, \
+                     mock.patch("sys.stdout", new=io.StringIO()):
+                    MSSQL.interactive_loop(ctx)
+                if source == lines:
+                    execute.assert_called_once_with("\n".join(lines), ctx)
+                else:
+                    execute.assert_not_called()
 
     def test_setup_readline_ignores_history_io_errors(self):
         fake_readline = types.SimpleNamespace(
@@ -3426,6 +3849,190 @@ class MssqlRegressionTests(unittest.TestCase):
         self.assertEqual(complete(".macro exec get"), ["getcalls", "getsessions"])
         self.assertEqual(complete(".macro add get"), [])
         self.assertIn("SELECT", complete("SEL"))
+
+    class _CompletionMetadataCursor:
+        """Answers the completer's INFORMATION_SCHEMA lookups from fixed data."""
+
+        def __init__(self, owner, tables, columns, schema_tables=None):
+            self.owner = owner
+            self.tables = tables
+            self.columns = columns
+            self.schema_tables = schema_tables or {}
+            self.description = [("x",)]
+
+        def execute(self, sql, params=()):
+            self.owner.queries.append((sql, params))
+            self.sql = sql
+            values = list(params.values()) if isinstance(params, dict) else list(params)
+            if self.owner.fail:
+                raise MSSQL.DBError[0]("metadata unavailable")
+            if "COLUMNS" in sql:
+                self.rows = [(c,) for c in self.columns.get(values[0], [])]
+            elif values:
+                self.rows = [(t,) for t in self.schema_tables.get(values[0], [])]
+            else:
+                self.rows = list(self.tables)
+
+        def fetchall(self):
+            return self.rows
+
+        def close(self):
+            pass
+
+    def _completion_ctx(self, dialect="mssql", fail=False):
+        owner = types.SimpleNamespace(queries=[], fail=fail)
+        if dialect == "mysql":
+            tables = [("shop", "Orders", "shop"), ("shop", "Customers", "shop")]
+        else:
+            tables = [
+                ("dbo", "Orders", "dbo"), ("dbo", "Customers", "dbo"),
+                ("dbo", "Order Lines", "dbo"), ("sales", "Leads", "dbo"),
+            ]
+        cursor = self._CompletionMetadataCursor(
+            owner, tables,
+            {"Orders": ["OrderId", "CustomerId", "Order Date"],
+             "Customers": ["CustomerId", "Name"],
+             "Leads": ["LeadId"]},
+            {"archive": ["OldOrders"]},
+        )
+        conn = types.SimpleNamespace(cursor=lambda *a: cursor)
+        ctx = {"conn": conn, "dialect": dialect,
+               "driver_name": "pymysql" if dialect == "mysql" else "pymssql",
+               "paramstyle": "pyformat"}
+        return ctx, owner
+
+    @staticmethod
+    def _complete_sql(ctx, line, prior=(), keywords=("SELECT", "select", "WHERE", "where")):
+        """Complete at "|" in LINE (default: end), using readline's default delimiters."""
+        if "|" not in line:
+            line += "|"
+        endidx = line.index("|")
+        line = line.replace("|", "", 1)
+        word = re.search(r"[^\s`~!@#$%^&*()\-=+\[{\]}\\;:'\",<>/?]*\Z", line[:endidx]).group()
+        begidx = endidx - len(word)
+        return MSSQL.sql_completion_candidates(ctx, line, begidx, endidx, list(prior), list(keywords))
+
+    def test_sql_completion_offers_tables_after_table_keywords(self):
+        ctx, _ = self._completion_ctx()
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Or"), ["Orders", "[Order Lines]"])
+        self.assertEqual(self._complete_sql(ctx, "select * from or"), ["Orders", "[Order Lines]"])
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Orders o JOIN Cu"), ["Customers"])
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Orders o, Cu"), ["Customers"])
+        self.assertEqual(self._complete_sql(ctx, "INSERT INTO Cu"), ["Customers"])
+        self.assertEqual(self._complete_sql(ctx, "UPDATE Cu"), ["Customers"])
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM sa"), ["sales."])
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM sales.L"), ["sales.Leads"])
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM [Or"), ["Orders]", "Order Lines]"])
+
+    def test_sql_completion_offers_columns_of_referenced_tables(self):
+        ctx, owner = self._completion_ctx()
+        self.assertEqual(
+            self._complete_sql(ctx, "SELECT * FROM Orders o JOIN Customers c ON o.Cu"),
+            ["o.CustomerId"],
+        )
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Orders o WHERE Or"),
+                         ["OrderId", "[Order Date]"])
+        # Columns of a FROM that comes after the cursor, and across continuation lines.
+        self.assertEqual(self._complete_sql(ctx, "SELECT Na| FROM Customers"), ["Name"])
+        self.assertEqual(self._complete_sql(ctx, "WHERE Na", ["SELECT *", "FROM Customers"]), ["Name"])
+        self.assertEqual(self._complete_sql(ctx, "UPDATE Customers SET Na"), ["Name"])
+        self.assertEqual(self._complete_sql(ctx, "INSERT INTO Customers (CustomerId, Na"), ["Name"])
+        # A comma in a SELECT list is a column position, not a table one.
+        self.assertEqual(self._complete_sql(ctx, "SELECT CustomerId, Na| FROM Customers"), ["Name"])
+        # Keywords still complete, after the columns.
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Customers WH"), ["WHERE"])
+        # Only the statement holding the cursor counts.
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Orders; SELECT * FROM Customers WHERE Or"), [])
+        # Column lists are cached per table.
+        column_queries = [q for q, _ in owner.queries if "COLUMNS" in q]
+        self.assertEqual(len(column_queries), 2)
+
+    def test_sql_completion_skips_strings_and_comments(self):
+        ctx, owner = self._completion_ctx()
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Orders WHERE x = 'Or"), [])
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Orders -- Or"), [])
+        self.assertEqual(self._complete_sql(ctx, "Or", ["SELECT * FROM Orders /* note"]), [])
+        self.assertEqual(owner.queries, [])
+
+    def test_sql_completion_mysql_quotes_with_backticks_and_qualifies_by_database(self):
+        ctx, owner = self._completion_ctx("mysql")
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Or"), ["Orders"])
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM `Or"), ["Orders`"])
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM archive.Ol"), ["archive.OldOrders"])
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Orders WHERE `Order D"), [])
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Orders WHERE Order"),
+                         ["OrderId", "`Order Date`"])
+        self.assertTrue(any("DATABASE()" in q for q, _ in owner.queries))
+        self.assertFalse(any("SCHEMA_NAME()" in q for q, _ in owner.queries))
+
+    def test_sql_completion_metadata_failure_is_quiet_and_retried(self):
+        ctx, owner = self._completion_ctx(fail=True)
+        with mock.patch("sys.stderr", new=io.StringIO()) as stderr:
+            self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Or"), [])
+        self.assertEqual(stderr.getvalue(), "")
+        owner.fail = False
+        self.assertEqual(self._complete_sql(ctx, "SELECT * FROM Or"), ["Orders", "[Order Lines]"])
+
+    def test_completion_cache_is_invalidated_by_ddl_and_use(self):
+        ctx, _ = self._completion_ctx()
+        ctx["driver_name"] = "pymysql"
+        with mock.patch.object(MSSQL, "_execute_sql", return_value=True):
+            for sql, invalidates in (
+                ("SELECT * FROM Orders", False),
+                ("CREATE TABLE t (id INT)", True),
+                ("use otherdb", True),
+                ("drop view v", True),
+            ):
+                self._complete_sql(ctx, "SELECT * FROM Or")
+                self.assertIn("completion_cache", ctx)
+                MSSQL.execute_sql(sql, ctx)
+                self.assertEqual("completion_cache" not in ctx, invalidates, sql)
+
+    def test_reconnect_invalidates_completion_cache(self):
+        ctx, _ = self._completion_ctx()
+        self._complete_sql(ctx, "SELECT * FROM Or")
+        ctx["conn_args"] = object()
+        new_conn = FakeConn()
+        driver = {"name": "pymssql", "version": "1", "paramstyle": "pyformat", "dialect": "mssql"}
+        with mock.patch.object(MSSQL, "_connect", return_value=(new_conn, "srv", driver)), \
+             mock.patch("sys.stderr", new=io.StringIO()):
+            MSSQL.run_dot_command(".reconnect", ctx)
+        self.assertNotIn("completion_cache", ctx)
+
+    def test_setup_readline_completes_table_names_for_sql_and_dot_commands(self):
+        ctx, _ = self._completion_ctx()
+        line = [""]
+        fake_readline = types.SimpleNamespace(
+            __doc__="",
+            set_completer=mock.Mock(),
+            parse_and_bind=mock.Mock(),
+            get_line_buffer=lambda: line[0].replace("|", ""),
+            get_begidx=lambda: len(line[0].split("|")[0]) - len(line[0].split("|")[0].split(" ")[-1]),
+            get_endidx=lambda: len(line[0].split("|")[0]),
+        )
+        with mock.patch.object(MSSQL, "readline", fake_readline):
+            MSSQL.setup_readline(ctx)
+        completer = fake_readline.set_completer.call_args.args[0]
+        fake_readline.parse_and_bind.assert_any_call("set completion-ignore-case on")
+
+        def complete(buf):
+            line[0] = buf if "|" in buf else buf + "|"
+            text = line[0].split("|")[0].split(" ")[-1]
+            out, state = [], 0
+            while (m := completer(text, state)) is not None:
+                out.append(m)
+                state += 1
+            return out
+
+        self.assertEqual(complete("select * from Cu"), ["Customers"])
+        self.assertEqual(complete("select Na| from Customers"), ["Name"])
+        self.assertEqual(complete(".schema Cu"), ["Customers"])
+        self.assertEqual(complete(".import data.csv Cu"), ["Customers"])
+        self.assertEqual(complete(".import Cu"), [])
+        self.assertIn(".schema", complete(".sch"))
+        self.assertIn("SELECT", complete("SEL"))
+        ctx["repl_buffer"] = ["SELECT *", "FROM Customers"]
+        self.assertEqual(complete("WHERE Na"), ["Name"])
 
     def test_load_readline_falls_back_to_pyreadline3(self):
         fallback = object()
@@ -4706,6 +5313,89 @@ class MssqlRegressionTests(unittest.TestCase):
         self.assertEqual(conn.commit_count, 1)
         self.assertEqual(cursor.close_count, 1)
 
+    def test_output_failure_drains_results_and_observes_later_database_errors(self):
+        for driver in ("pymssql", "pyodbc"):
+            for explicit in (False, True):
+                for output_failure in ("format", "write"):
+                    late_errors = (None, "nextset", "fetch")
+                    if output_failure == "write":
+                        late_errors += ("current_fetch",)
+                    for late_error in late_errors:
+                        with self.subTest(driver=driver, explicit=explicit,
+                                          output_failure=output_failure, late_error=late_error):
+                            conn = PymssqlTransactionConn() if driver == "pymssql" else OdbcTransactionConn()
+                            ctx = self._transaction_ctx(conn=conn)
+                            ctx["driver_name"] = driver
+                            if explicit:
+                                self.assertTrue(MSSQL.execute_sql("BEGIN TRAN", ctx))
+                            ctx["mode"] = "json" if output_failure == "format" else "csv"
+                            if output_failure == "write":
+                                ctx["output"].write = mock.Mock(side_effect=OSError("output unavailable"))
+                            factory = conn.cursor
+                            events = []
+                            sql = "INSERT INTO t VALUES (2); SELECT id FROM t; SELECT id FROM t"
+                            def result_cursor():
+                                cursor = factory()
+                                execute = cursor.execute
+                                def execute_batch(statement, params=()):
+                                    if statement != sql:
+                                        return execute(statement, params)
+                                    execute("INSERT INTO t VALUES (2)")
+                                    cursor.description = [("id",), ("id",)] if output_failure == "format" else [("id",)]
+                                    result_index = 0
+                                    remaining = [[[(2,)]], [[(3,)], [(4,)]]]
+                                    def fetchall():
+                                        remaining[0] = []
+                                        return [(2, 2)]
+                                    def fetchmany(size):
+                                        self.assertEqual(size, MSSQL.RESULT_CHUNK_ROWS)
+                                        events.append(("fetch", result_index))
+                                        if result_index == 0 and not remaining[0] and late_error == "current_fetch":
+                                            raise conn.error_type("late current_fetch failure")
+                                        if result_index == 1 and late_error == "fetch":
+                                            raise conn.error_type("late fetch failure")
+                                        return remaining[result_index].pop(0) if remaining[result_index] else []
+                                    def nextset():
+                                        nonlocal result_index
+                                        events.append(("nextset", result_index))
+                                        if result_index == 0 and late_error == "nextset":
+                                            raise conn.error_type("late nextset failure")
+                                        if result_index == 1:
+                                            return None
+                                        result_index = 1
+                                        cursor.description = [("id",)]
+                                        return True
+                                    cursor.fetchall = fetchall
+                                    cursor.fetchmany = fetchmany
+                                    cursor.nextset = nextset
+                                cursor.execute = execute_batch
+                                return cursor
+                            conn.cursor = result_cursor
+                            commit = conn.commit
+                            def commit_after_results():
+                                events.append(("commit", None))
+                                commit()
+                            conn.commit = commit_after_results
+                            with mock.patch("sys.stderr", new=io.StringIO()) as stderr:
+                                if late_error:
+                                    self.assertFalse(MSSQL.execute_sql(sql, ctx))
+                                    self.assertIn("late " + late_error + " failure", stderr.getvalue())
+                                    self.assertEqual(conn.commit_count, 0)
+                                else:
+                                    error_type = MSSQL.ResultFormatError if output_failure == "format" else OSError
+                                    with self.assertRaises(error_type):
+                                        MSSQL.execute_sql(sql, ctx)
+                                    self.assertIn(("nextset", 1), events)
+                                    if not explicit:
+                                        self.assertEqual(events[-1], ("commit", None))
+                            if late_error != "current_fetch":
+                                self.assertIn(("nextset", 0), events)
+                            self.assertEqual(conn.durable, [2] if not explicit and late_error is None else [])
+                            self.assertEqual(conn.pending, [2] if explicit else [])
+                            self.assertEqual(conn.depth, int(explicit))
+                            if output_failure == "write":
+                                self.assertEqual(ctx["output"].write.call_count, 1)
+
     def test_execute_sql_does_not_commit_exec_inside_explicit_transaction(self):
         cursor = FakeCursor([{"description": [("id",)], "rows": [(1,)]}])
         conn = FakeConn(cursor)
@@ -4840,7 +5530,7 @@ class MssqlRegressionTests(unittest.TestCase):
 
             # Existing file untouched, and no stray .tmp file left behind.
             self.assertEqual(csv_path.read_text(encoding="utf-8"), "old\n")
-            self.assertEqual(os.listdir(tmpdir), ["out.csv"])
+            self.assertEqual([path.name for path in export_files(tmpdir)], ["out.csv"])
 
     # ── Streaming output for row-independent modes ────────────────────────
 
@@ -4909,6 +5599,162 @@ class MssqlRegressionTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "-- (no rows)\n")
 
     # ── Import error messages carry true source row numbers ───────────────
+
+    def test_mysql_streaming_output_errors_drain_results_and_recover(self):
+        for later_error in (None, "deadlock", "lost_connection"):
+            with self.subTest(later_error=later_error):
+                ctx = self._transaction_ctx(mysql=True)
+                conn = ctx["conn"]
+                with mock.patch("sys.stderr", new=io.StringIO()):
+                    MSSQL.execute_sql("BEGIN TRAN", ctx)
+                    MSSQL.execute_sql("INSERT INTO t VALUES (9)", ctx)
+                factory = conn.cursor
+                drained = []
+
+                class StreamingCursor(FakeCursor):
+                    def __init__(self):
+                        super().__init__([{"description": [("id",)]}])
+                        self.rows = iter([(1,), (2,), (3,)])
+
+                    def fetchmany(self, size):
+                        # Deliver small chunks to ensure output fails before EOF.
+                        chunk = list(itertools.islice(self.rows, 1))
+                        drained.extend(chunk)
+                        if not chunk:
+                            conn.refresh_status()
+                        return chunk
+
+                    def nextset(self):
+                        if later_error == "deadlock":
+                            conn.discard()
+                            raise FakePymysqlError(1213, "late deadlock")
+                        if later_error == "lost_connection":
+                            conn.closed = True
+                            raise FakePymysqlError(MSSQL.MYSQL_CR_SERVER_LOST, "socket read timed out")
+                        return None
+
+                stream = StreamingCursor()
+
+                def choose_cursor(cursor_class=None):
+                    if cursor_class is not None:
+                        self.assertIs(cursor_class, MSSQL.pymysql.cursors.SSCursor)
+                        return stream
+                    return factory()
+
+                conn.cursor = choose_cursor
+                ctx["mode"] = "csv"
+                ctx["output"] = mock.Mock(write=mock.Mock(side_effect=OSError("output failed")))
+                with mock.patch("sys.stderr", new=io.StringIO()) as stderr, \
+                     mock.patch.object(MSSQL, "_mysql_kill_running_query", return_value=True) as cancel:
+                    if later_error is None:
+                        with self.assertRaisesRegex(OSError, "output failed"):
+                            MSSQL.execute_sql("SELECT id FROM t", ctx)
+                        self.assertEqual(conn.pending, [9])
+                        self.assertEqual(ctx["transaction_depth"], 1)
+                    else:
+                        self.assertFalse(MSSQL.execute_sql("SELECT id FROM t", ctx))
+                        if later_error == "deadlock":
+                            self.assertEqual(ctx["transaction_depth"], 0)
+                            self.assertEqual(conn.pending, [])
+                            self.assertIn("late deadlock", stderr.getvalue())
+                        else:
+                            self.assertFalse(ctx["connection_usable"])
+                            cancel.assert_called_once_with(ctx)
+                    if later_error != "lost_connection":
+                        cancel.assert_not_called()
+                self.assertEqual(drained, [(1,), (2,), (3,)])
+                self.assertEqual(stream.close_count, 1)
+
+    def test_mysql_export_close_failures_preserve_output_and_recover(self):
+        for append in (False, True):
+            for interruption in (False, True):
+                with self.subTest(append=append, interruption=interruption), tempfile.TemporaryDirectory() as tmpdir:
+                    ctx = self._transaction_ctx(mysql=True)
+                    conn = ctx["conn"]
+                    with mock.patch("sys.stderr", new=io.StringIO()):
+                        MSSQL.execute_sql("BEGIN TRAN", ctx)
+                    factory = conn.cursor
+                    stream = FakeCursor([{"description": [("id",)]}])
+                    stream.fetchmany = mock.Mock(return_value=[(1,)])
+
+                    def close():
+                        conn.discard()
+                        if interruption:
+                            raise KeyboardInterrupt
+                        raise FakePymysqlError(1213, "deadlock while draining")
+
+                    stream.close = mock.Mock(side_effect=close)
+                    conn.cursor = lambda cursor_class=None: stream if cursor_class is not None else factory()
+                    target = Path(tmpdir) / "out.csv"
+                    original = "id\n0\n"
+                    target.write_text(original, encoding="utf-8")
+                    command = f"t {quote_dot_arg(target)}" + (" --append" if append else "")
+                    with mock.patch("sys.stderr", new=io.StringIO()) as stderr, \
+                         mock.patch.object(MSSQL, "_csv_export_line", side_effect=OSError("output failed")):
+                        if interruption:
+                            with self.assertRaises(KeyboardInterrupt):
+                                MSSQL.export_data(command, ctx)
+                            MSSQL._handle_repl_interrupt(ctx)
+                        else:
+                            MSSQL.export_data(command, ctx)
+                            self.assertIn("deadlock while draining", stderr.getvalue())
+                    self.assertEqual(ctx["transaction_depth"], 0)
+                    self.assertEqual(target.read_text(encoding="utf-8"), original)
+                    self.assertEqual(export_files(tmpdir), [target])
+                    stream.close.assert_called_once()
+
+    def test_mysql_streaming_cursors_read_rows_lazily(self):
+        for operation in ("export", "csv", "line", "insert"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as tmpdir:
+                row_count = 1201
+                requests = []
+                produced = 0
+
+                class LazyCursor(FakeCursor):
+                    def __init__(self):
+                        super().__init__([{"description": [("id",)]}])
+
+                    def execute(self, sql, params=()):
+                        self.executed.append((sql, params))
+                        self.rows = iter((i,) for i in range(row_count))
+
+                    def fetchall(self):
+                        raise AssertionError("streaming must not fetch all rows")
+
+                    def fetchmany(self, size):
+                        nonlocal produced
+                        requests.append(size)
+                        chunk = list(itertools.islice(self.rows, size))
+                        produced += len(chunk)
+                        return chunk
+
+                cursor = LazyCursor()
+                conn = FakeConn(cursor)
+                conn.server_status = 2
+
+                def choose_cursor(cursor_class=None):
+                    self.assertIs(cursor_class, MSSQL.pymysql.cursors.SSCursor)
+                    self.assertEqual(produced, 0)
+                    return cursor
+
+                conn.cursor = mock.Mock(side_effect=choose_cursor)
+                output = io.StringIO()
+                ctx = {"conn": conn, "dialect": "mysql", "driver_name": "pymysql",
+                       "mode": operation, "rowcount": False, "output": output,
+                       "insert_table": "`t`"}
+                with mock.patch("sys.stderr", new=io.StringIO()):
+                    if operation == "export":
+                        target = Path(tmpdir) / "out.csv"
+                        MSSQL.export_data(f"t {quote_dot_arg(target)} --chunk 17", ctx)
+                        text = target.read_text(encoding="utf-8")
+                    else:
+                        self.assertTrue(MSSQL.execute_sql("SELECT id FROM t", ctx))
+                        text = output.getvalue()
+                self.assertEqual(produced, row_count)
+                self.assertEqual(set(requests), {17 if operation == "export" else MSSQL.RESULT_CHUNK_ROWS})
+                self.assertIn("1200", text)
+                self.assertEqual(cursor.close_count, 1)
+                self.assertEqual(ctx.get("transaction_depth", 0), 0)
 
     def test_import_skip_reports_source_row_numbers_after_validation_skips(self):
         class ImportCursor(FakeCursor):
@@ -5087,6 +5933,8 @@ class MssqlRegressionTests(unittest.TestCase):
         self.assertEqual(scan("SELECT 1--1;")[4], "1")
         self.assertEqual(scan("SELECT 1 -- c;", dialect="mysql")[4], "1")
         self.assertEqual(scan("SELECT 1 # c;", dialect="mysql")[4], "1")
+        self.assertEqual(scan("SELECT col# c;", dialect="mysql")[3:5], (["SELECT", "COL"], "l"))
+        self.assertEqual(scan("SELECT @col# c;", dialect="mysql")[3:5], (["SELECT", "@COL"], "l"))
         # Backticks quote identifiers; brackets don't.
         self.assertNotIn(";", scan("SELECT `a;b`", dialect="mysql")[3])
         self.assertIn(";", scan("SELECT [a;b]", dialect="mysql")[3])
@@ -5944,6 +6792,23 @@ class MssqlRegressionTests(unittest.TestCase):
                 MSSQL.build_connection(self._mysql_args(user="app"))
         self.assertNotIn(Exception, MSSQL.DBError)
 
+    def test_db_error_types_require_exception_subclasses(self):
+        native_error = type("NativeDriverError", (Exception,), {})
+        module = load_mssql_module(_mssql=types.SimpleNamespace(MSSQLException=native_error))
+        try:
+            raise native_error("native driver failed")
+        except module.DBError as error:
+            self.assertIsInstance(error, native_error)
+        for invalid in (str, object, KeyboardInterrupt, None):
+            with self.subTest(candidate=invalid):
+                module = load_mssql_module(_mssql=types.SimpleNamespace(MSSQLException=invalid))
+                self.assertNotIn(invalid, module.DBError)
+                self.assertTrue(all(issubclass(error, Exception) for error in module.DBError))
+                try:
+                    raise FakePymssqlError("driver failed")
+                except module.DBError as error:
+                    self.assertIsInstance(error, FakePymssqlError)
+
     def test_main_closes_active_connection_after_reconnects(self):
         for reconnects, error in ((0, None), (1, None), (2, None), (1, RuntimeError("loop failed"))):
             with self.subTest(reconnects=reconnects, error=error):
@@ -6680,6 +7545,232 @@ class MssqlRegressionTests(unittest.TestCase):
         self.assertEqual(conn.durable, [1])
         self.assertEqual(ctx["transaction_depth"], 0)
 
+    def test_implicit_transaction_verification_failures_block_following_work(self):
+        for failure in ("open", "execute", "fetch", "empty", "close", "state"):
+            with self.subTest(failure=failure):
+                conn = ImplicitTransactionConn()
+                ctx = self._transaction_ctx(conn=conn)
+                factory = conn.cursor
+                def failing_cursor():
+                    if failure == "open" and conn.implicit:
+                        raise FakePymssqlError("verification cursor unavailable")
+                    cursor = factory()
+                    execute, fetchall, close = cursor.execute, cursor.fetchall, cursor.close
+                    selected_sql = ""
+                    def execute_with_failure(sql, params=()):
+                        nonlocal selected_sql
+                        selected_sql = sql
+                        if (failure == "execute" and sql == "SELECT @@OPTIONS & 2"
+                                or failure == "state" and sql.startswith("SELECT XACT_STATE")):
+                            raise FakePymssqlError("verification failed")
+                        return execute(sql, params)
+                    def fetch_with_failure():
+                        if selected_sql == "SELECT @@OPTIONS & 2":
+                            if failure == "fetch":
+                                raise FakePymssqlError("verification fetch failed")
+                            if failure == "empty":
+                                return []
+                        return fetchall()
+                    def close_with_failure():
+                        close()
+                        if failure == "close" and selected_sql == "SELECT @@OPTIONS & 2":
+                            raise FakePymssqlError("verification close failed")
+                    cursor.execute = execute_with_failure
+                    cursor.fetchall = fetch_with_failure
+                    cursor.close = close_with_failure
+                    return cursor
+                conn.cursor = failing_cursor
+                with mock.patch("sys.stderr", new=io.StringIO()) as stderr:
+                    self.assertFalse(MSSQL.execute_sql("SET IMPLICIT_TRANSACTIONS ON", ctx))
+                    before = list(conn.executed)
+                    self.assertFalse(MSSQL.execute_sql("INSERT INTO t VALUES (7)", ctx))
+                    MSSQL.import_data("unused.csv t", ctx)
+                    MSSQL.export_data("t unused.csv", ctx)
+                self.assertTrue(conn.implicit)
+                self.assertFalse(ctx.get("connection_usable", True))
+                self.assertEqual(conn.executed, before)
+                self.assertEqual(conn.autocommit_calls, [])
+                self.assertIn("Cannot verify", stderr.getvalue())
+                self.assertIn(".reconnect", stderr.getvalue())
+
+    def test_direct_query_errors_recover_or_block_transaction_state(self):
+        for operation in ("metadata", "foreign_key", "identity_enable", "export_execute", "export_fetch"):
+            for outcome in ("deadlock", "statement_error", "unverified"):
+                with self.subTest(operation=operation, outcome=outcome), tempfile.TemporaryDirectory() as tmpdir:
+                    ctx = self._transaction_ctx(mysql=operation == "foreign_key")
+                    conn = ctx["conn"]
+                    with mock.patch("sys.stderr", new=io.StringIO()):
+                        self.assertTrue(MSSQL.execute_sql("BEGIN TRAN", ctx))
+                        self.assertTrue(MSSQL.execute_sql("INSERT INTO t VALUES (1)", ctx))
+                    factory = conn.cursor
+                    failed = False
+                    def fail_query():
+                        nonlocal failed
+                        failed = True
+                        if outcome != "statement_error":
+                            conn.discard()
+                        raise conn.error_type("query failed; transaction may have rolled back")
+                    def failing_cursor():
+                        cursor = factory()
+                        execute = cursor.execute
+                        export_selected = False
+                        def execute_with_failure(sql, params=()):
+                            nonlocal export_selected
+                            if failed and outcome == "unverified" and (
+                                    sql.startswith("SELECT XACT_STATE") or sql == "DO 0"):
+                                raise conn.error_type("state unavailable")
+                            if not failed and (
+                                    operation == "metadata" and "INFORMATION_SCHEMA.COLUMNS" in sql
+                                    or operation == "foreign_key" and "REFERENTIAL_CONSTRAINTS" in sql
+                                    or operation == "identity_enable" and sql.startswith("SET IDENTITY_INSERT")
+                                    or operation == "export_execute" and sql == "SELECT * FROM [dbo].[t]"):
+                                fail_query()
+                            export_selected = sql == "SELECT * FROM [dbo].[t]"
+                            result = execute(sql, params)
+                            if operation == "identity_enable" and "INFORMATION_SCHEMA.COLUMNS" in sql:
+                                cursor.rows = [("id", "int", "NO", 0, 1)]
+                            return result
+                        def fetchmany(size):
+                            if operation == "export_fetch" and export_selected and not failed:
+                                fail_query()
+                            return []
+                        cursor.execute = execute_with_failure
+                        cursor.fetchmany = fetchmany
+                        return cursor
+                    conn.cursor = failing_cursor
+                    target = Path(tmpdir) / "out.csv"
+                    target.write_text("previous export", encoding="utf-8")
+                    source = Path(tmpdir) / "rows.csv"
+                    source.write_text("id\n3\n", encoding="utf-8")
+                    with mock.patch("sys.stderr", new=io.StringIO()) as stderr:
+                        if operation.startswith("export"):
+                            MSSQL.export_data(f"t {quote_dot_arg(target)}", ctx)
+                        else:
+                            options = (" --truncate" if operation == "foreign_key" else
+                                       " --keep-identity" if operation == "identity_enable" else "")
+                            MSSQL.import_data(f"{quote_dot_arg(source)} t" + options, ctx)
+                        before = list(conn.executed)
+                        next_ok = MSSQL.execute_sql("INSERT INTO t VALUES (2)", ctx)
+                    self.assertTrue(failed)
+                    self.assertIn("query failed", stderr.getvalue())
+                    self.assertEqual(target.read_text(encoding="utf-8"), "previous export")
+                    self.assertEqual(set(export_files(tmpdir)), {target, source})
+                    if outcome == "unverified":
+                        self.assertFalse(ctx.get("connection_usable", True))
+                        self.assertFalse(next_ok)
+                        self.assertEqual(conn.executed, before)
+                        self.assertIn("Cannot verify transaction state", stderr.getvalue())
+                    else:
+                        self.assertTrue(next_ok)
+                        self.assertTrue(ctx.get("connection_usable", True))
+                        self.assertEqual(ctx["transaction_depth"], conn.depth)
+                        self.assertEqual(conn.depth, int(outcome == "statement_error"))
+                        self.assertEqual(conn.durable, [] if outcome == "statement_error" else [2])
+                        self.assertEqual(conn.pending, [1, 2] if outcome == "statement_error" else [])
+
+    def test_recovery_verifies_transactions_before_allowing_more_sql(self):
+        for mysql in (False, True):
+            for operation in ("metadata", "import", "truncate", "interrupt"):
+                for outcome in ("deadlock", "statement_error", "unverified"):
+                    with self.subTest(mysql=mysql, operation=operation, outcome=outcome), tempfile.TemporaryDirectory() as tmpdir:
+                        ctx = self._transaction_ctx(mysql=mysql)
+                        conn = ctx["conn"]
+                        with mock.patch("sys.stderr", new=io.StringIO()) as stderr:
+                            MSSQL.execute_sql("BEGIN TRAN", ctx)
+                            MSSQL.execute_sql("INSERT INTO t VALUES (1)", ctx)
+                            factory = conn.cursor
+                            failed = False
+                            import_stderr = ""
+
+                            def failing_cursor(cursor_class=None):
+                                cur = factory()
+                                execute = cur.execute
+
+                                def execute_with_failure(sql, params=()):
+                                    nonlocal failed
+                                    if failed and outcome == "unverified" and (
+                                            sql.startswith("SELECT XACT_STATE") or sql == "DO 0"):
+                                        raise conn.error_type("state probe unavailable")
+                                    trigger = (
+                                        operation == "metadata" and (
+                                            "sys.databases" in sql or "INFORMATION_SCHEMA.SCHEMATA" in sql)
+                                        or operation == "import" and sql.startswith(("BEGIN TRY", "INSERT"))
+                                        or operation == "truncate" and sql.startswith(("TRUNCATE", "DELETE")))
+                                    if trigger and not failed:
+                                        failed = True
+                                        if outcome != "statement_error":
+                                            conn.discard()
+                                        raise conn.error_type("operation failed")
+                                    result = execute(sql, params)
+                                    if "REFERENTIAL_CONSTRAINTS" in sql:
+                                        cur.rows = [(0,)]
+                                    return result
+
+                                cur.execute = execute_with_failure
+                                return cur
+
+                            conn.cursor = failing_cursor
+                            if operation == "metadata":
+                                MSSQL.run_dot_command(".databases", ctx)
+                            elif operation == "interrupt":
+                                failed = True
+                                if outcome != "statement_error":
+                                    conn.discard()
+                                MSSQL._handle_repl_interrupt(ctx)
+                            else:
+                                import_stderr = self._transaction_import(
+                                    ctx, "id\n3\n" if operation == "import" else "id\n",
+                                    "--truncate" if operation == "truncate" else "")
+                            before = list(conn.executed)
+                            ok = MSSQL.execute_sql("INSERT INTO t VALUES (2)", ctx)
+                            if outcome == "unverified":
+                                blocked_path = quote_dot_arg(Path(tmpdir) / "unused.csv")
+                                MSSQL.import_data(f"{blocked_path} t", ctx)
+                                MSSQL.export_data(f"t {blocked_path}", ctx)
+                        self.assertTrue(failed)
+                        if outcome == "unverified":
+                            self.assertFalse(ok)
+                            self.assertFalse(ctx["connection_usable"])
+                            self.assertEqual(conn.executed, before)
+                            self.assertIn("Cannot verify transaction state", stderr.getvalue() + import_stderr)
+                            self.assertIn(".reconnect", stderr.getvalue())
+                        else:
+                            self.assertTrue(ok)
+                            self.assertEqual(ctx["transaction_depth"], conn.depth)
+                            self.assertEqual(conn.pending, [1, 2] if outcome == "statement_error" else [])
+                            self.assertEqual(conn.durable, [] if outcome == "statement_error" else [2])
+
+    def test_import_skip_does_not_retry_when_transaction_verification_fails(self):
+        ctx = self._transaction_ctx()
+        conn = ctx["conn"]
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            MSSQL.execute_sql("BEGIN TRAN", ctx)
+        factory = conn.cursor
+        attempts = []
+
+        def failing_cursor():
+            cur = factory()
+            execute = cur.execute
+
+            def execute_with_failure(sql, params=()):
+                if sql.startswith("BEGIN TRY"):
+                    attempts.append(sql)
+                    conn.discard()
+                    raise FakePymssqlError("batch failed")
+                if sql.startswith("SELECT XACT_STATE"):
+                    raise FakePymssqlError("state probe failed")
+                return execute(sql, params)
+
+            cur.execute = execute_with_failure
+            return cur
+
+        conn.cursor = failing_cursor
+        stderr = self._transaction_import(ctx, "id\n1\n2\n", "--on-error skip")
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(ctx["connection_usable"])
+        self.assertIn("batch failed", stderr)
+        self.assertIn("Cannot verify transaction state", stderr)
+
     def test_implicit_transaction_import_waits_for_user_commit(self):
         ctx = self._transaction_ctx(conn=ImplicitTransactionConn())
         conn = ctx["conn"]
@@ -6983,6 +8074,127 @@ class MssqlRegressionTests(unittest.TestCase):
                 MSSQL.import_data(f"{quote_dot_arg(path)} t --keep-identity", {"conn": FakeConn(metadata)})
         self.assertEqual(metadata.executed[-1][0], "SET IDENTITY_INSERT [dbo].[t] OFF")
 
+    def test_identity_insert_cleanup_failure_blocks_sql_until_reconnect(self):
+        for explicit in (False, True):
+            for batch_fails in (False, True):
+                with self.subTest(explicit=explicit, batch_fails=batch_fails):
+                    ctx = self._transaction_ctx()
+                    conn = ctx["conn"]
+                    if explicit:
+                        self.assertTrue(MSSQL.execute_sql("BEGIN TRAN", ctx))
+                    factory = conn.cursor
+                    def failing_cursor():
+                        cursor = factory()
+                        execute = cursor.execute
+                        def execute_with_failure(sql, params=()):
+                            if sql.endswith(" OFF") and sql.startswith("SET IDENTITY_INSERT"):
+                                raise FakePymssqlError("identity cleanup timed out")
+                            result = execute(sql, params)
+                            if "INFORMATION_SCHEMA.COLUMNS" in sql:
+                                cursor.rows = [("id", "int", "NO", 0, 1)]
+                            return result
+                        cursor.execute = execute_with_failure
+                        return cursor
+                    conn.cursor = failing_cursor
+                    stderr = self._transaction_import(
+                        ctx, "id\nbad\n" if batch_fails else "id\n1\n", "--keep-identity")
+                    self.assertFalse(ctx.get("connection_usable", True))
+                    self.assertIn("Error disabling IDENTITY_INSERT", stderr)
+                    self.assertIn("identity cleanup timed out", stderr)
+                    self.assertIn(".reconnect", stderr)
+                    self.assertNotIn("Done.", stderr)
+                    if batch_fails:
+                        self.assertIn("bad row", stderr)
+                    before = list(conn.executed)
+                    with mock.patch("sys.stderr", new=io.StringIO()):
+                        self.assertFalse(MSSQL.execute_sql("INSERT INTO t VALUES (2)", ctx))
+                        MSSQL.import_data("unused.csv t", ctx)
+                    self.assertEqual(conn.executed, before)
+                    replacement = PymssqlTransactionConn()
+                    with mock.patch.object(MSSQL, "_connect", return_value=(replacement, "test", FAKE_DRIVER)), \
+                         mock.patch("sys.stderr", new=io.StringIO()):
+                        MSSQL.run_dot_command(".reconnect", ctx)
+                        self.assertTrue(MSSQL.execute_sql("INSERT INTO t VALUES (9)", ctx))
+                    self.assertEqual(replacement.durable, [9])
+
+    def test_identity_setup_failure_always_runs_cleanup(self):
+        for explicit in (False, True):
+            for failure in ("interrupt", "database"):
+                for cleanup_failure in (None, "database", "interrupt"):
+                    with self.subTest(explicit=explicit, failure=failure, cleanup=cleanup_failure):
+                        ctx = self._transaction_ctx()
+                        conn = ctx["conn"]
+                        with mock.patch("sys.stderr", new=io.StringIO()):
+                            if explicit:
+                                MSSQL.execute_sql("BEGIN TRAN", ctx)
+                                MSSQL.execute_sql("INSERT INTO t VALUES (9)", ctx)
+                        factory = conn.cursor
+                        identity_on = False
+                        off_attempted = False
+                        cursors = []
+
+                        def identity_cursor():
+                            cur = factory()
+                            cur.close = mock.Mock()
+                            cursors.append(cur)
+                            execute = cur.execute
+
+                            def execute_with_failure(sql, params=()):
+                                nonlocal identity_on, off_attempted
+                                if sql.startswith("SET IDENTITY_INSERT"):
+                                    if sql.endswith(" ON"):
+                                        identity_on = True
+                                        if failure == "interrupt":
+                                            raise KeyboardInterrupt
+                                        raise FakePymssqlError("setup failed after applying option")
+                                    off_attempted = True
+                                    if cleanup_failure == "database":
+                                        raise FakePymssqlError("cleanup failed")
+                                    if cleanup_failure == "interrupt":
+                                        raise KeyboardInterrupt
+                                    identity_on = False
+                                result = execute(sql, params)
+                                if "INFORMATION_SCHEMA.COLUMNS" in sql:
+                                    cur.rows = [("id", "int", "NO", 0, 1)]
+                                return result
+
+                            cur.execute = execute_with_failure
+                            return cur
+
+                        conn.cursor = identity_cursor
+                        with tempfile.TemporaryDirectory() as tmpdir:
+                            path = Path(tmpdir) / "rows.csv"
+                            path.write_text("id\n1\n", encoding="utf-8")
+                            read_csv = MSSQL.read_csv_data
+                            sources = []
+
+                            def track_csv(*args):
+                                source, columns = read_csv(*args)
+                                sources.append(source)
+                                return source, columns
+
+                            with mock.patch.object(MSSQL, "read_csv_data", side_effect=track_csv), \
+                                 mock.patch("sys.stderr", new=io.StringIO()) as stderr:
+                                MSSQL._run_repl_action(
+                                    lambda: MSSQL.import_data(
+                                        f"{quote_dot_arg(path)} t --keep-identity --truncate", ctx), ctx)
+                                before = list(conn.executed)
+                                ok = MSSQL.execute_sql("INSERT INTO t VALUES (2)", ctx)
+                            self.assertTrue(sources[0]._file.closed)
+                        self.assertTrue(off_attempted)
+                        self.assertEqual(identity_on, cleanup_failure is not None)
+                        self.assertTrue(all(cur.close.called for cur in cursors))
+                        self.assertFalse(any(sql.startswith("TRUNCATE") for sql, _ in conn.executed))
+                        if cleanup_failure:
+                            self.assertFalse(ok)
+                            self.assertFalse(ctx["connection_usable"])
+                            self.assertEqual(conn.executed, before)
+                            self.assertIn(".reconnect", stderr.getvalue())
+                        else:
+                            self.assertTrue(ok)
+                            self.assertEqual(conn.pending, [9, 2] if explicit else [])
+                            self.assertEqual(conn.durable, [] if explicit else [2])
+
     def test_import_decodes_hex_for_clr_type_columns(self):
         _, inserted, _ = self._import_rows(
             "g,h\n0xe610,0x58\nPOINT(1 2),/1/\n", [("g", "geography"), ("h", "hierarchyid")])
@@ -7125,6 +8337,51 @@ class MssqlRegressionTests(unittest.TestCase):
                 self.assertTrue(all(isinstance(row[0], decimal.Decimal) for row in inserted[0]))
                 self.assertIn("Done. 3 rows", stderr)
 
+    def test_import_nested_json_values_obey_error_policy(self):
+        for fmt in ("json", "jsonl"):
+            for driver in ("pymssql", "pyodbc", "pymysql"):
+                for policy in ("abort", "skip"):
+                    for explicit in (False, True):
+                        for value in ({}, {"nested": 1}, [], [1], [1, 2]):
+                            with self.subTest(fmt=fmt, driver=driver, policy=policy,
+                                              explicit=explicit, value=value):
+                                conn = (OdbcTransactionConn() if driver == "pyodbc" else
+                                        MysqlTransactionConn() if driver == "pymysql" else
+                                        PymssqlTransactionConn())
+                                ctx = self._transaction_ctx(conn=conn, mysql=driver == "pymysql")
+                                ctx["driver_name"] = driver
+                                ctx["paramstyle"] = "qmark" if driver == "pyodbc" else "format"
+                                conn.durable = [99]
+                                if explicit:
+                                    self.assertTrue(MSSQL.execute_sql("BEGIN" if driver == "pymysql" else "BEGIN TRAN", ctx))
+                                records = [{"id": 1}, {"id": value}, {"id": 2}]
+                                text = json.dumps(records) if fmt == "json" else "\n".join(map(json.dumps, records))
+                                stderr = self._transaction_import(ctx, text, f"--format {fmt} --on-error {policy}")
+                                self.assertIn("Row 2" if policy == "abort" else "row 2", stderr)
+                                self.assertIn("Column id: expected a scalar JSON value", stderr)
+                                expected = [99, 1, 2] if policy == "skip" else [99]
+                                self.assertEqual(conn.durable, [99] if explicit else expected)
+                                self.assertEqual(conn.pending, expected if explicit else [])
+                                self.assertEqual(conn.depth, int(explicit))
+                                self.assertTrue(ctx.get("connection_usable", True))
+                                if policy == "skip":
+                                    self.assertIn("Done. 2 rows", stderr)
+                                    self.assertIn("1 row(s) skipped", stderr)
+                                else:
+                                    self.assertNotIn("Done.", stderr)
+                                    self.assertFalse(any(sql.startswith("INSERT") for sql, _ in conn.executed))
+
+    def test_import_json_text_cells_can_contain_serialized_objects_and_arrays(self):
+        values = ['{"nested": 1}', "[1, 2]", "", None]
+        for fmt in ("json", "jsonl"):
+            with self.subTest(fmt=fmt):
+                records = [{"value": value} for value in values]
+                text = json.dumps(records) if fmt == "json" else "\n".join(map(json.dumps, records))
+                _, inserted, stderr = self._import_rows(text, [("value", "varchar")], suffix=fmt)
+                self.assertEqual(inserted, [[(value,) for value in values]])
+                self.assertIn("Done. 4 rows", stderr)
+                self.assertNotIn("Error", stderr)
+
     def test_export_csv_distinguishes_empty_string_from_null(self):
         class ExportCursor(FakeCursor):
             def __init__(self, description, rows):
@@ -7193,6 +8450,98 @@ class MssqlRegressionTests(unittest.TestCase):
             for field in ('"a""""b"', '"abc"d', 'abcd,"x"'):
                 with self.subTest(field=field), self.assertRaises(csv.Error):
                     list(MSSQL._iter_csv_records(io.StringIO(field), ","))
+
+    def test_csv_chunk_boundaries_preserve_quotes_crlf_and_nulls(self):
+        text = 'a,"",\r\n"x\r\ny",""""\r\nfoo,,"bar"\r\n'
+        expected = [["a", "", None], ["x\r\ny", '"'], ["foo", None, "bar"]]
+        for size in range(1, len(text) + 1):
+            with self.subTest(size=size):
+                chunks = [text[i:i + size] for i in range(0, len(text), size)]
+                self.assertEqual(list(MSSQL._iter_csv_records(chunks, ",")), expected)
+
+    def test_csv_field_limit_stops_reading_before_full_physical_line(self):
+        class BoundedRead(io.StringIO):
+            def __init__(self):
+                super().__init__("id\n" + "x" * 1000000 + "\n")
+                self.sizes = []
+                self.closed_position = None
+            def read(self, size=-1):
+                self.sizes.append(size)
+                self.assert_size(size)
+                return super().read(size)
+            def assert_size(self, size):
+                if not 0 < size <= 5:
+                    raise AssertionError(f"unbounded read: {size}")
+            def close(self):
+                if not self.closed:
+                    self.closed_position = self.tell()
+                super().close()
+        source = BoundedRead()
+        with mock.patch("builtins.open", return_value=source), \
+             mock.patch.object(MSSQL, "IMPORT_READ_CHARS", 5), \
+             mock.patch.object(MSSQL, "MAX_CSV_IMPORT_FIELD_CHARS", 16):
+            rows, _ = MSSQL.read_csv_data("rows.csv", False, ",", 0, ["id"])
+            with self.assertRaisesRegex(csv.Error, "field larger"):
+                next(rows)
+        self.assertTrue(source.sizes)
+        self.assertTrue(source.closed)
+        self.assertLess(source.closed_position, 64)
+
+    def test_csv_record_size_and_column_limits(self):
+        with mock.patch.object(MSSQL, "MAX_IMPORT_RECORD_CHARS", 6):
+            self.assertEqual(list(MSSQL._iter_csv_records(["abc,def\n", "a,b\n"], ",")),
+                             [["abc", "def"], ["a", "b"]])
+            with self.assertRaisesRegex(csv.Error, "record exceeds"):
+                list(MSSQL._iter_csv_records(["abc,defg\n"], ","))
+        with mock.patch.object(MSSQL, "MAX_CSV_IMPORT_COLUMNS", 2):
+            self.assertEqual(list(MSSQL._iter_csv_records(["a,b\n"], ",")), [["a", "b"]])
+            with self.assertRaisesRegex(csv.Error, "column limit"):
+                list(MSSQL._iter_csv_records(["a,b,\n"], ","))
+
+    def test_jsonl_limits_apply_before_parsing_stripping_and_skipping(self):
+        for position in ("first", "later", "skipped"):
+            with self.subTest(position=position):
+                content = ("{\"id\":1}\n" if position == "later" else "") + " " * 1000 + "\n"
+                source = io.StringIO(content)
+                read = source.readline
+                sizes = []
+                def bounded_readline(size=-1):
+                    sizes.append(size)
+                    self.assertEqual(size, 17)
+                    return read(size)
+                source.readline = bounded_readline
+                with mock.patch("builtins.open", return_value=source), \
+                     mock.patch.object(MSSQL, "MAX_IMPORT_RECORD_CHARS", 16):
+                    with self.assertRaisesRegex(ValueError, "JSONL record exceeds"):
+                        rows, _ = MSSQL.read_json_data("rows.jsonl", int(position == "skipped"))
+                        self.assertEqual(next(rows), {"id": 1})
+                        next(rows)
+                self.assertTrue(source.closed)
+                self.assertTrue(sizes)
+        source = io.StringIO('{"id":1}' + " " * 7 + "\n")
+        with mock.patch("builtins.open", return_value=source), \
+             mock.patch.object(MSSQL, "MAX_IMPORT_RECORD_CHARS", 16):
+            rows, _ = MSSQL.read_json_data("rows.jsonl", 0)
+            self.assertEqual(list(rows), [{"id": 1}])
+        self.assertTrue(source.closed)
+
+    def test_import_surrogate_strings_obey_error_policy(self):
+        for fmt in ("json", "jsonl"):
+            for policy in ("abort", "skip"):
+                for escaped in ("\\ud800", "\\udfff"):
+                    with self.subTest(fmt=fmt, policy=policy, escaped=escaped):
+                        records = ['{"id":1}', '{"id":"' + escaped + '"}', '{"id":2}']
+                        text = "[" + ",".join(records) + "]" if fmt == "json" else "\n".join(records)
+                        _, inserted, stderr = self._import_rows(text, [("id", "int")], suffix=fmt,
+                                                               options=f"--on-error {policy}")
+                        self.assertIn("Column id: unpaired Unicode surrogate", stderr)
+                        self.assertEqual(inserted, [[(1,), (2,)]] if policy == "skip" else [])
+        for fmt in ("json", "jsonl"):
+            records = ['{"s":"\\ud83d\\ude00"}', '{"s":"\\\\ud800"}']
+            text = "[" + ",".join(records) + "]" if fmt == "json" else "\n".join(records)
+            _, inserted, stderr = self._import_rows(text, [("s", "nvarchar")], suffix=fmt)
+            self.assertEqual(inserted, [[("😀",), ("\\ud800",)]])
+            self.assertNotIn("Error", stderr)
 
     def test_import_invalid_binary_hex_obeys_abort_and_skip(self):
         for policy in ("abort", "skip"):
@@ -7274,16 +8623,18 @@ class MssqlRegressionTests(unittest.TestCase):
                 sql = f"SELECT {opening}first\nGO\nCOMMIT;\nlast{closing} FROM t;"
                 self.assertEqual(MSSQL.split_batches(sql + "\nGO\nSELECT 2;", dialect),
                                  [sql, "SELECT 2;"])
-                self.assertFalse(MSSQL._ends_with_statement_terminator(
-                    f"SELECT {opening}first\nCOMMIT;".splitlines(), dialect))
                 self.assertNotIn("COMMIT", MSSQL._sql_parser_tokens(sql, dialect))
                 ctx = {"dialect": dialect}
-                with mock.patch("builtins.input", side_effect=sql.splitlines() + [EOFError()]), \
-                     mock.patch.object(MSSQL, "setup_readline"), \
-                     mock.patch.object(MSSQL, "execute_sql", return_value=True) as execute, \
-                     mock.patch("sys.stdout", new=io.StringIO()):
-                    MSSQL.interactive_loop(ctx)
-                execute.assert_called_once_with(sql, ctx)
+                for source in (sql, f"SELECT {opening}first\nCOMMIT;"):
+                    with mock.patch("builtins.input", side_effect=source.splitlines() + [EOFError()]), \
+                         mock.patch.object(MSSQL, "setup_readline"), \
+                         mock.patch.object(MSSQL, "execute_sql", return_value=True) as execute, \
+                         mock.patch("sys.stdout", new=io.StringIO()):
+                        MSSQL.interactive_loop(ctx)
+                    if source == sql:
+                        execute.assert_called_once_with(sql, ctx)
+                    else:
+                        execute.assert_not_called()
 
     def test_import_csv_header_parser_error_closes_resources_without_truncating(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -7304,6 +8655,31 @@ class MssqlRegressionTests(unittest.TestCase):
             self.assertTrue(all(stream.closed for stream in opened))
             self.assertEqual(cursor.close_count, 1)
             self.assertFalse(any(sql.startswith("TRUNCATE") for sql, _ in cursor.executed))
+
+    def test_import_empty_csv_header_preserves_rows_and_transaction(self):
+        for contents in ("\n", "\n\n", "\r\n\r\n"):
+            for explicit in (False, True):
+                for truncate in (False, True):
+                    with self.subTest(contents=contents, explicit=explicit, truncate=truncate):
+                        ctx = self._transaction_ctx()
+                        conn = ctx["conn"]
+                        conn.durable = [9]
+                        if explicit:
+                            self.assertTrue(MSSQL.execute_sql("BEGIN TRAN", ctx))
+                        opened = []
+                        real_open = open
+                        def track_open(*args, **kwargs):
+                            stream = real_open(*args, **kwargs)
+                            opened.append(stream)
+                            return stream
+                        with mock.patch("builtins.open", side_effect=track_open):
+                            stderr = self._transaction_import(ctx, contents, "--truncate" if truncate else "")
+                        self.assertIn("CSV header is empty", stderr)
+                        self.assertTrue(all(stream.closed for stream in opened))
+                        self.assertEqual(conn.durable, [9])
+                        self.assertEqual(conn.pending, [9] if explicit else [])
+                        self.assertEqual(conn.depth, int(explicit))
+                        self.assertFalse(any(sql.startswith(("INSERT", "TRUNCATE")) for sql, _ in conn.executed))
 
     def test_streamed_utf8_errors_preserve_prior_batches_and_explicit_transaction(self):
         for fmt in ("csv", "jsonl"):
@@ -7414,7 +8790,7 @@ class MssqlRegressionTests(unittest.TestCase):
                                       {"conn": FakeConn(cursor)})
                 self.assertIn("alias duplicate", stderr.getvalue())
                 self.assertEqual(path.read_text(), "original\n")
-                self.assertEqual(list(Path(tmpdir).iterdir()), [path])
+                self.assertEqual(export_files(tmpdir), [path])
                 self.assertEqual(cursor.close_count, 1)
 
     def test_duplicate_json_output_error_still_commits_completed_dml(self):
@@ -7461,6 +8837,58 @@ class MssqlRegressionTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 1)
         self.assertTrue(conn.closed)
         self.assertIn("alias duplicate", stderr.getvalue())
+
+class UsagePdfRegressionTests(unittest.TestCase):
+    def test_pdf_failures_preserve_previous_output_and_remove_temporary_files(self):
+        failures = {
+            "startup": FileNotFoundError,
+            "timeout": subprocess.TimeoutExpired,
+            "exit": RuntimeError,
+            "missing": RuntimeError,
+            "empty": RuntimeError,
+            "replace": OSError,
+        }
+        for failure, expected_error in failures.items():
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmpdir:
+                target = Path(tmpdir) / "usage.pdf"
+                target.write_bytes(b"previous good PDF")
+                def run_chrome(command, **kwargs):
+                    self.assertEqual(target.read_bytes(), b"previous good PDF")
+                    output = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--print-to-pdf=")))
+                    self.assertEqual(output.parent.parent, target.parent)
+                    self.assertEqual(kwargs["timeout"], 120)
+                    if failure == "startup":
+                        raise FileNotFoundError("Chrome missing")
+                    if failure != "missing":
+                        output.write_bytes(b"" if failure == "empty" else b"new PDF")
+                    if failure == "timeout":
+                        raise subprocess.TimeoutExpired(command, 120)
+                    return subprocess.CompletedProcess(command, int(failure == "exit"), stderr="Chrome diagnostic")
+                replacement = (mock.patch.object(Path, "replace", side_effect=OSError("replace failed"))
+                               if failure == "replace" else nullcontext())
+                with mock.patch.object(USAGE_PDF.subprocess, "run", side_effect=run_chrome), replacement:
+                    with self.assertRaises(expected_error) as error:
+                        USAGE_PDF.print_to_pdf("chrome", Path(tmpdir) / "usage.html", target)
+                if expected_error is RuntimeError:
+                    self.assertIn(f"Chrome failed to write {target}", str(error.exception))
+                    self.assertIn("Chrome diagnostic", str(error.exception))
+                self.assertEqual(target.read_bytes(), b"previous good PDF")
+                self.assertEqual(list(Path(tmpdir).iterdir()), [target])
+
+    def test_pdf_success_replaces_output_only_after_rendering(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "usage.pdf"
+            target.write_bytes(b"previous good PDF")
+            def run_chrome(command, **kwargs):
+                self.assertEqual(target.read_bytes(), b"previous good PDF")
+                output = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--print-to-pdf=")))
+                output.write_bytes(b"new PDF")
+                return subprocess.CompletedProcess(command, 0, stderr="harmless diagnostic")
+            with mock.patch.object(USAGE_PDF.subprocess, "run", side_effect=run_chrome):
+                USAGE_PDF.print_to_pdf("chrome", Path(tmpdir) / "usage.html", target)
+            self.assertEqual(target.read_bytes(), b"new PDF")
+            self.assertEqual(list(Path(tmpdir).iterdir()), [target])
+
 
 if __name__ == "__main__":
     unittest.main()

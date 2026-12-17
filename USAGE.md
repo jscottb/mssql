@@ -244,6 +244,15 @@ mysql> SELECT id, name
 | Ctrl-D (EOF) | Exits, same as `.quit` or `.exit` |
 | Tab | Completes SQL keywords (upper or lower case) and dot commands; after `.macro`, completes subcommands and macro names |
 
+Tab completion also knows the database's tables and columns:
+
+- **Table names** after `FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE` and `TRUNCATE`, after a comma in a `FROM` list, and as the table argument of `.schema`, `.columns`, `.export` and `.import FILE`. Tables in your default schema complete by bare name; other schemas complete as `schema.` and then, after the dot, the tables in that schema. On MySQL, tables in the current database complete by bare name and `otherdb.` completes the tables in `otherdb`.
+- **Column names** everywhere else in a statement, drawn from the tables it names (the `FROM` may come after the cursor, or on an earlier line of a multi-line statement). Typing `alias.` or `table.` completes just that table's columns, so `SELECT o.` then Tab, in `... FROM Orders o`, lists the columns of `Orders`.
+- Names match case-insensitively. Names that need quoting are offered as `[Order Lines]` (MySQL: `` `Order Lines` ``); type the opening `[` or `` ` `` first and the completion supplies the closing one.
+- Nothing is completed inside a string or comment.
+
+Names are looked up the first time you press Tab and then cached. The cache is cleared when a statement containing `CREATE`, `ALTER`, `DROP`, `RENAME`, `sp_rename`, `USE` or `SELECT ... INTO` runs, and on `.reconnect`. Lookup errors are silent; the next Tab tries again.
+
 ### History
 
 When `readline` is available, up to 1,000 lines of history are saved to `~/.mssql_query_history` (on Windows, `%APPDATA%\mssql_query_history.txt`) and reloaded the next time you start. SQL Server and MySQL sessions share the same history file.
@@ -268,6 +277,7 @@ Streaming modes write results in 500-row chunks, so very large result sets aren'
 - Binary values appear as `0x`-prefixed hex in CSV and JSON. INSERT output uses `0x...` for SQL Server and `X'...'` for MySQL.
 - MySQL `TIME` values print as `[-]HH:MM:SS[.ffffff]`, for example `-30:15:00`.
 - In JSON, NaN and infinity become `null`; dates, decimals and other non-JSON types become strings.
+- `--spreadsheet-safe` prefixes formula-like CSV text and headers with an apostrophe, including text beginning with `=`, `+`, `-`, or `@` after whitespace. Numeric values stay numeric. This changes exported text; leave it off for exact database round trips.
 - JSON requires unique column labels. Alias duplicate columns in a join, such as `SELECT a.id AS a_id, b.id AS b_id`, before selecting JSON output.
 - INSERT output writes datetimes with millisecond precision and a four-digit year, and preserves SQL Server `datetimeoffset` offsets. SQL Server strings containing NUL are written as a `REPLACE(...)` expression, and a backslash before a line break is doubled so T-SQL's line continuation doesn't drop it; both replay exactly. NaN or infinity become `NULL`, booleans become `1`/`0`, and strings use `''` escaping (MySQL also doubles backslashes). SQL Server strings use Unicode literals (`N'...'`). Identifiers are quoted `[like_this]` for SQL Server and `` `like_this` `` for MySQL.
 
@@ -352,6 +362,8 @@ Macros are stored as JSON in `~/.mssql_macros`, grouped by database:
 }
 ```
 
+The macro file is limited to 8 MiB of UTF-8 JSON. Saves write, flush and sync a temporary file in the same directory before atomically replacing the original. A failed write, sync or replacement leaves the previous file intact. Invalid Unicode strings are rejected before saving.
+
 ```text
 mssql> .macro add getcalls "select * from Calls where call_id='%1' order by call_time desc;"
 mssql> .macro add sessions "select SessionId, RunDate from CallSession order by RunDate desc;"
@@ -403,6 +415,7 @@ mssql> select * from Calls where call_id='A-1001' order by call_time desc;
 | `--null-as STR` | Empty (CSV), `null` (JSON) | Text written for NULL |
 | `--chunk N` | 500 | Rows fetched per round trip |
 | `--append` | Off | Appends to FILE instead of replacing it; not allowed for JSON array output |
+| `--spreadsheet-safe` | Off | Escapes formula-like CSV text and headers for spreadsheet use; also available as a global CLI option |
 
 Use `-` or `stdout` as FILE to write to standard output.
 
@@ -422,6 +435,8 @@ Use `-` or `stdout` as FILE to write to standard output.
 ### Failures and partial files
 
 A new export is written to a temporary file next to the target and renamed over it only after it completes. If it fails or you press Ctrl-C, the target is left untouched. With `--append`, a failed export truncates the file back to its previous length. Progress and the final `Exported N rows ... in Xs` summary go to stderr.
+
+Exports to the same canonical path coordinate through an OS lock, held through writing and any rollback. A competing export waits up to 30 seconds. The hidden `.FILENAME.mssql-export.lock` sidecar remains for later exports; leave it in place. Other programs writing the same file must coordinate with this lock too.
 
 ## Importing data
 
@@ -457,7 +472,9 @@ A new export is written to a temporary file next to the target and renamed over 
 - An empty JSON array or JSONL file (such as the export of an empty table) imports no rows.
 - For binary columns (`binary`, `varbinary`, `image`, or MySQL blob types) and SQL Server's `geography`, `geometry` and `hierarchyid` columns, exported `0x...` values are decoded back to bytes, including `0x` for empty bytes. Other values in those columns (such as WKT text like `POINT(1 2)`) are passed through as text. Text columns retain their literal values. Malformed binary hex follows `--on-error abort|skip`.
 
-A JSON array file is read into memory and is limited to 512 MiB; JSONL is streamed line by line, so use JSONL for large imports. A single CSV field may hold up to 512 Mi characters. A bare table name means `dbo.table` on SQL Server and the current database on MySQL.
+A JSON array file is read into memory and is limited to 512 MiB; JSONL is streamed with a limit of 512 Mi characters per line, including its line ending. CSV is read in bounded chunks: a field and the combined field contents of a record may each hold up to 512 Mi characters, and a record may contain up to 32,768 columns. These limits also apply to skipped input. A bare table name means `dbo.table` on SQL Server and the current database on MySQL.
+
+JSON cells must be scalar values; encode an object or array as a JSON string when storing it in a text column. Unpaired Unicode surrogates are rejected according to `--on-error`.
 
 ### Errors
 
@@ -536,6 +553,7 @@ python3 mssql.py [OPTIONS] [DATABASE] [SQL_FILE]
 | `--insert-table TABLE` | None | Target table for `--mode insert` (required with it) |
 | `--insert-microseconds` | Off | In insert mode, keep sub-millisecond digits of datetime values (see [Insert mode](#insert-mode)) |
 | `--no-headers` | Off | Suppresses column headers |
+| `--spreadsheet-safe` | Off | Escapes formula-like text and headers in CSV query output and exports |
 | `--timer` | Off | Shows execution time per statement |
 | `--rowcount` | Off (on at the prompt) | Shows row counts |
 | `-o`, `--output FILE` | stdout | Writes results to FILE |

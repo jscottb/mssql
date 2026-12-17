@@ -74,12 +74,93 @@ A missing or malformed file stops the tool before it connects (exit code 1). Err
 
 ### Precedence
 
-1. Command-line flags (`-H`, `-P`, `-U`, `-W`, `-d`, positional database)
+1. Command-line flags (`-H`, `-P`, `-U`, `-W` or `--password-file`, `-d`, positional database)
 2. Values from `--env-file`
 3. Environment variables (`MSSQL_*`, or `MYSQL_*` with `--mysql`)
 4. Built-in defaults: host `localhost`, port 1433 (3306 for MySQL)
 
 An explicitly empty password (`--password ''`) overrides a password from the env file or environment. MySQL passwords are sent as UTF-8.
+
+### Base64-encoded passwords
+
+A password that starts with `%%b64%%` is base64-decoded before it is used, wherever it comes from: `-W`/`--password`, an `--env-file`, or the `MSSQL_PASSWORD`/`MYSQL_PASSWORD` environment variable. This keeps passwords with quotes, `#`, `$` or spaces out of shell and dotenv quoting rules.
+
+```bash
+$ echo 'ThisIsMyPassword' | base64
+VGhpc0lzTXlQYXNzd29yZAo=
+$ export MSSQL_PASSWORD='%%b64%%VGhpc0lzTXlQYXNzd29yZAo='
+```
+
+The decoded bytes must be valid UTF-8. One trailing newline (`\n` or `\r\n`) is dropped, since `echo ... | base64` encodes one; use `printf '%s'` if the password really ends in a newline. Trailing `=` padding is optional and may be off (a hand-added `=` is ignored), but spaces or any other character outside the base64 alphabet are rejected. Invalid base64 stops the tool before it connects (exit code 1); the error names the source and the reason but never the value. Base64 is an encoding, not encryption: anyone who can read the value can decode it.
+
+### Fernet-encrypted passwords
+
+A password that starts with `%%fernet%%` is a [Fernet](https://cryptography.io/en/latest/fernet/) token, decrypted with a key you keep somewhere else. Like `%%b64%%`, it works from `-W`, an `--env-file`, or the environment. It needs the `cryptography` package (`pip install cryptography`), which is loaded only when such a password is used.
+
+Create a key once, keep it private, and encrypt the password with it:
+
+```bash
+$ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())" > ~/.mssql.key
+$ chmod 600 ~/.mssql.key
+$ python3 -c "import getpass, pathlib; from cryptography.fernet import Fernet; \
+    f = Fernet(pathlib.Path('~/.mssql.key').expanduser().read_bytes().strip()); \
+    print('%%fernet%%' + f.encrypt(getpass.getpass().encode()).decode())"
+Password:
+%%fernet%%gAAAAABp...
+```
+
+Put the printed value in `MSSQL_PASSWORD` (or `MYSQL_PASSWORD`, or `DB_PASSWORD` in an env file), or save it in a file for `--password-file` (see below), and point the tool at the key. The first of these that is set wins:
+
+1. `--fernet-key-file FILE`
+2. In the `--env-file`: `MSSQL_FERNET_KEY_FILE` (`MYSQL_FERNET_KEY_FILE` with `--mysql`, or `DB_FERNET_KEY_FILE`), the path to a key file; then `MSSQL_FERNET_KEY` (`MYSQL_FERNET_KEY`, or `DB_FERNET_KEY`), the key itself
+3. In the process environment: `MSSQL_FERNET_KEY_FILE`, then `MSSQL_FERNET_KEY` (`MYSQL_*` with `--mysql`)
+
+So a key named in the env file always beats one exported in your shell, as with other settings; a relative key-file path in an env file is relative to the env file's directory. Keep the key out of the file that holds the token, or the encryption adds nothing. A key file that other users can read or write draws a warning (`chmod 600` it). A wrong key or a damaged token stops the tool before it connects (exit code 1); errors name where the key came from but never show the key, the token or the password. One trailing newline in the decrypted text is dropped, as with `%%b64%%`.
+
+### Password files
+
+`--password-file FILE` reads the password from a file instead of the command line, so it never appears in shell history or process listings. The contents are treated exactly like a `-W` value: plain text, `%%b64%%…`, or `%%fernet%%…` (decrypted with the key from the sources above). One trailing newline is dropped, and so is a UTF-8 byte-order mark; other leading or trailing spaces are part of the password.
+
+```bash
+$ python3 -c "...encrypt as above..." > ~/.mssql.pw && chmod 600 ~/.mssql.pw
+$ python3 mssql.py -H myserver -U app -d mydb --password-file ~/.mssql.pw --fernet-key-file ~/.mssql.key
+```
+
+Like `-W`, it beats a password from an env file or the environment. It cannot be combined with `-W` or `-E`. The file must be UTF-8, non-empty, and at most 64 KiB (an empty file, for example from a password store that failed to unlock, stops the tool before it connects rather than sending an empty password). A regular file that other users can read or write draws a warning, and errors never show its contents.
+
+Process substitution keeps the secret off disk entirely, and works for the key too:
+
+```bash
+$ python3 mssql.py --env-file app.env --password-file <(pass show db/app) --fernet-key-file <(pass show db/key)
+```
+
+A pipe like this can be read only once, so the tool keeps what it read and reuses it for `.reconnect` (and, with `--mysql`, for the side connection that cancels a timed-out query). A regular file is read again on each reconnect, so a password changed on disk takes effect at the next `.reconnect`.
+
+### Checking a password
+
+When a login fails, `--check-password` shows what the tool would actually send, without connecting and without printing the password. It resolves and decodes the password exactly as a real connect does (same sources, same precedence, same `%%b64%%`/`%%fernet%%` handling), then reports:
+
+- where the password came from (`-W`, `--password-file`, the env file, or the environment) and how it was decoded (for `%%fernet%%`, where the key came from)
+- its length in characters and UTF-8 bytes, and the first 16 hex digits of its SHA-256
+- warnings for things that commonly break logins: leading or trailing spaces, control characters such as a stray carriage return, non-breaking or zero-width spaces from copy-paste, non-ASCII characters, an empty password, no user, or a `DOMAIN\user` login (which pymssql sends as NTLM rather than as a SQL login)
+
+On a terminal it then asks for the expected password at a hidden prompt (press Enter to skip) and says whether the two match. If they differ, it says how (different lengths, extra trailing characters, or the position of the first difference).
+
+```bash
+$ python3 mssql.py --env-file app.env --check-password
+Password check (no connection is made):
+  backend:   SQL Server (pymssql)
+  server:    myserver:1433   database: mydb
+  user:      'app'
+  source:    --env-file 'app.env' (MSSQL_PASSWORD or DB_PASSWORD)
+  encoding:  %%b64%% (base64-decoded)
+  length:    9 characters, 9 UTF-8 bytes
+  sha256:    6b2f0c1e9d3a4b57…  (compare: printf '%s' 'EXPECTED' | sha256sum)
+  warning:   control character(s) U+000D (e.g. a carriage return from a Windows-edited file)
+Type the expected password to compare (Enter to skip):
+```
+
+If the passwords match and the login still fails, decoding is not the problem. Look at the user, the database (a database you cannot open also gives "Login failed"), or the server's authentication mode instead. The SQL Server error log records the reason for each failed login. The exit code is 0 when the password resolves (and matches, if you typed one), and 1 when it fails to decode or does not match. `--check-password` cannot be combined with `-E`.
 
 ### Timeouts
 
@@ -161,7 +242,16 @@ mysql> SELECT id, name
 | Ctrl-C at the prompt | Discards the statement being typed |
 | Ctrl-C while a query runs | Prints "Interrupted." and returns to the prompt. Re-reads transaction state when the connection survives; if MySQL closes it, attempts cancellation and asks you to `.reconnect` |
 | Ctrl-D (EOF) | Exits, same as `.quit` or `.exit` |
-| Tab | Completes SQL keywords (upper or lower case) and dot commands |
+| Tab | Completes SQL keywords (upper or lower case) and dot commands; after `.macro`, completes subcommands and macro names |
+
+Tab completion also knows the database's tables and columns:
+
+- **Table names** after `FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE` and `TRUNCATE`, after a comma in a `FROM` list, and as the table argument of `.schema`, `.columns`, `.export` and `.import FILE`. Tables in your default schema complete by bare name; other schemas complete as `schema.` and then, after the dot, the tables in that schema. On MySQL, tables in the current database complete by bare name and `otherdb.` completes the tables in `otherdb`.
+- **Column names** everywhere else in a statement, drawn from the tables it names (the `FROM` may come after the cursor, or on an earlier line of a multi-line statement). Typing `alias.` or `table.` completes just that table's columns, so `SELECT o.` then Tab, in `... FROM Orders o`, lists the columns of `Orders`.
+- Names match case-insensitively. Names that need quoting are offered as `[Order Lines]` (MySQL: `` `Order Lines` ``); type the opening `[` or `` ` `` first and the completion supplies the closing one.
+- Nothing is completed inside a string or comment.
+
+Names are looked up the first time you press Tab and then cached. The cache is cleared when a statement containing `CREATE`, `ALTER`, `DROP`, `RENAME`, `sp_rename`, `USE` or `SELECT ... INTO` runs, and on `.reconnect`. Lookup errors are silent; the next Tab tries again.
 
 ### History
 
@@ -187,6 +277,7 @@ Streaming modes write results in 500-row chunks, so very large result sets aren'
 - Binary values appear as `0x`-prefixed hex in CSV and JSON. INSERT output uses `0x...` for SQL Server and `X'...'` for MySQL.
 - MySQL `TIME` values print as `[-]HH:MM:SS[.ffffff]`, for example `-30:15:00`.
 - In JSON, NaN and infinity become `null`; dates, decimals and other non-JSON types become strings.
+- `--spreadsheet-safe` prefixes formula-like CSV text and headers with an apostrophe, including text beginning with `=`, `+`, `-`, or `@` after whitespace. Numeric values stay numeric. This changes exported text; leave it off for exact database round trips.
 - JSON requires unique column labels. Alias duplicate columns in a join, such as `SELECT a.id AS a_id, b.id AS b_id`, before selecting JSON output.
 - INSERT output writes datetimes with millisecond precision and a four-digit year, and preserves SQL Server `datetimeoffset` offsets. SQL Server strings containing NUL are written as a `REPLACE(...)` expression, and a backslash before a line break is doubled so T-SQL's line continuation doesn't drop it; both replay exactly. NaN or infinity become `NULL`, booleans become `1`/`0`, and strings use `''` escaping (MySQL also doubles backslashes). SQL Server strings use Unicode literals (`N'...'`). Identifiers are quoted `[like_this]` for SQL Server and `` `like_this` `` for MySQL.
 
@@ -232,6 +323,7 @@ Dot commands work only at the interactive prompt, at the start of a new statemen
 | `.headers on\|off` | Shows or hides header rows |
 | `.output FILE [--append] [--insert TABLE]` | Sends results to FILE; `.output -` returns to stdout |
 | `.read FILE` | Runs a SQL script, split on `GO` like `-f` |
+| `.macro add\|edit\|delete\|list\|use\|exec ...` | Saves, lists and runs SQL macros with `%1`, `%2`, ... parameters (see [Macros](#macros)) |
 | `.reconnect` | Reconnects with the original settings and resets transaction tracking |
 | `.timer on\|off` | Shows or hides elapsed time per statement |
 | `.rowcount on\|off` | Shows or hides row counts |
@@ -252,6 +344,53 @@ Reopening the same file flushes the previous writer before overwriting or append
 ### .reconnect
 
 Use `.reconnect` after a dropped connection or a query timeout. It opens a new connection before closing the old one, so if reconnecting fails you keep the old session. Any transaction open on the old connection is lost.
+
+### Macros
+
+A macro is a saved piece of SQL with optional parameters `%1`, `%2`, ... . Macros belong to the database you connected to: each database has its own set, so `.macro list` shows only the current database's macros and the same name can hold different SQL in different databases. The database is the name given with `DBNAME`, `-d`, `MSSQL_DATABASE`/`MYSQL_DATABASE` or the env file, compared without regard to case. The server doesn't matter, so a database with the same name on two servers shares one set of macros. Switching databases with `USE` doesn't change which macros you see. Macros saved without a database name are kept under `(default)`.
+
+Macros are stored as JSON in `~/.mssql_macros`, grouped by database:
+
+```json
+{
+  "callsdb": {
+    "getcalls": "select * from Calls where call_id='%1' order by call_time desc;"
+  },
+  "reporting": {
+    "sessions": "select SessionId, RunDate from CallSession order by RunDate desc;"
+  }
+}
+```
+
+The macro file is limited to 8 MiB of UTF-8 JSON. Saves write, flush and sync a temporary file in the same directory before atomically replacing the original. A failed write, sync or replacement leaves the previous file intact. Invalid Unicode strings are rejected before saving.
+
+```text
+mssql> .macro add getcalls "select * from Calls where call_id='%1' order by call_time desc;"
+mssql> .macro add sessions "select SessionId, RunDate from CallSession order by RunDate desc;"
+mssql> .macro list
+getcalls  select * from Calls where call_id='%1' order by call_time desc;
+sessions  select SessionId, RunDate from CallSession order by RunDate desc;
+mssql> .macro exec getcalls 'A-1001'
+mssql> .macro use getcalls 'A-1001'
+mssql> select * from Calls where call_id='A-1001' order by call_time desc;
+```
+
+| Subcommand | What it does |
+| --- | --- |
+| `add NAME "SQL"` | Saves a new macro. Refuses a name that already exists |
+| `edit NAME "SQL"` | Replaces the text of an existing macro |
+| `delete NAME` | Deletes a macro |
+| `list` | Shows each name and the first 60 characters of its text |
+| `use NAME [ARGS...]` | Puts the macro on the next input line so you can edit it before pressing Enter. With ARGS, the parameters are filled in first; without, `%1` etc. are left in place |
+| `exec NAME [ARGS...]` | Runs the macro, split on `GO` like `.read` |
+
+- **Names** use letters, digits, `_`, `.` and `-`.
+- **Text**: wrap the SQL in double quotes (single quotes inside are kept). Unquoted text after the name is also taken as-is.
+- **Arguments** are split like a shell command line, so `'2026-11-15'` or `"two words"` is one argument and its outer quotes are removed. The first argument replaces every `%1`, the second every `%2`, and so on (`%10` and up work too).
+- **Substitution is plain text**: put quotes around the placeholder in the macro (`call_id='%1'`) when the value is a string. A value containing `'` is not escaped.
+- **Literal percent**: write `%%` for a `%` that must not be read as a parameter, for example `LIKE '%%1%%'`. Other `%` characters (`LIKE 'abc%'`) need no escaping.
+- `exec` refuses to run if the macro uses a parameter with no matching argument, and warns about extra arguments.
+- `use` needs `readline`. Without it, or for a multi-line macro, it prints the macro text to stderr instead.
 
 ## Exporting data
 
@@ -276,6 +415,7 @@ Use `.reconnect` after a dropped connection or a query timeout. It opens a new c
 | `--null-as STR` | Empty (CSV), `null` (JSON) | Text written for NULL |
 | `--chunk N` | 500 | Rows fetched per round trip |
 | `--append` | Off | Appends to FILE instead of replacing it; not allowed for JSON array output |
+| `--spreadsheet-safe` | Off | Escapes formula-like CSV text and headers for spreadsheet use; also available as a global CLI option |
 
 Use `-` or `stdout` as FILE to write to standard output.
 
@@ -295,6 +435,8 @@ Use `-` or `stdout` as FILE to write to standard output.
 ### Failures and partial files
 
 A new export is written to a temporary file next to the target and renamed over it only after it completes. If it fails or you press Ctrl-C, the target is left untouched. With `--append`, a failed export truncates the file back to its previous length. Progress and the final `Exported N rows ... in Xs` summary go to stderr.
+
+Exports to the same canonical path coordinate through an OS lock, held through writing and any rollback. A competing export waits up to 30 seconds. The hidden `.FILENAME.mssql-export.lock` sidecar remains for later exports; leave it in place. Other programs writing the same file must coordinate with this lock too.
 
 ## Importing data
 
@@ -330,7 +472,9 @@ A new export is written to a temporary file next to the target and renamed over 
 - An empty JSON array or JSONL file (such as the export of an empty table) imports no rows.
 - For binary columns (`binary`, `varbinary`, `image`, or MySQL blob types) and SQL Server's `geography`, `geometry` and `hierarchyid` columns, exported `0x...` values are decoded back to bytes, including `0x` for empty bytes. Other values in those columns (such as WKT text like `POINT(1 2)`) are passed through as text. Text columns retain their literal values. Malformed binary hex follows `--on-error abort|skip`.
 
-A JSON array file is read into memory and is limited to 512 MiB; JSONL is streamed line by line, so use JSONL for large imports. A single CSV field may hold up to 512 Mi characters. A bare table name means `dbo.table` on SQL Server and the current database on MySQL.
+A JSON array file is read into memory and is limited to 512 MiB; JSONL is streamed with a limit of 512 Mi characters per line, including its line ending. CSV is read in bounded chunks: a field and the combined field contents of a record may each hold up to 512 Mi characters, and a record may contain up to 32,768 columns. These limits also apply to skipped input. A bare table name means `dbo.table` on SQL Server and the current database on MySQL.
+
+JSON cells must be scalar values; encode an object or array as a JSON string when storing it in a text column. Unpaired Unicode surrogates are rejected according to `--on-error`.
 
 ### Errors
 
@@ -389,9 +533,12 @@ python3 mssql.py [OPTIONS] [DATABASE] [SQL_FILE]
 | `-H`, `--host HOST` | `localhost` | Server hostname |
 | `-P`, `--port PORT` | 1433 (3306 with `--mysql`) | Server port |
 | `-U`, `--user USER` | None | Login name; required except with `-E` |
-| `-W`, `--password PASSWORD` | Empty | Login password; prefer the environment or an env file |
+| `-W`, `--password PASSWORD` | Empty | Login password; prefer the environment or an env file. A `%%b64%%` prefix marks it base64-encoded |
 | `-d`, `--database DATABASE` | Server default | Database to use |
 | `--env-file FILE` | None | Reads connection settings from a dotenv file |
+| `--password-file FILE` | None | Reads the password (plain, `%%b64%%` or `%%fernet%%`) from a file |
+| `--fernet-key-file FILE` | None | Key for a `%%fernet%%`-encrypted password |
+| `--check-password` | Off | Reports how the password resolves (source, decoding, length, fingerprint, warnings), then exits without connecting |
 | `--timeout SECS` | 30 | Login/connect timeout |
 | `--query-timeout SECS` | 30 | Per-query timeout |
 | `--mysql` | Off | Connects to MySQL with pymysql |
@@ -406,6 +553,7 @@ python3 mssql.py [OPTIONS] [DATABASE] [SQL_FILE]
 | `--insert-table TABLE` | None | Target table for `--mode insert` (required with it) |
 | `--insert-microseconds` | Off | In insert mode, keep sub-millisecond digits of datetime values (see [Insert mode](#insert-mode)) |
 | `--no-headers` | Off | Suppresses column headers |
+| `--spreadsheet-safe` | Off | Escapes formula-like text and headers in CSV query output and exports |
 | `--timer` | Off | Shows execution time per statement |
 | `--rowcount` | Off (on at the prompt) | Shows row counts |
 | `-o`, `--output FILE` | stdout | Writes results to FILE |
@@ -420,6 +568,8 @@ python3 mssql.py [OPTIONS] [DATABASE] [SQL_FILE]
 | `MSSQL_USER` | `MYSQL_USER` | `DB_USER` | Login name |
 | `MSSQL_PASSWORD` | `MYSQL_PASSWORD` | `DB_PASSWORD` | Login password |
 | `MSSQL_DATABASE` | `MYSQL_DATABASE` | `DB_NAME`, `DB_DATABASE` | Database |
+| `MSSQL_FERNET_KEY_FILE` | `MYSQL_FERNET_KEY_FILE` | `DB_FERNET_KEY_FILE` | Fernet key file for a `%%fernet%%` password |
+| `MSSQL_FERNET_KEY` | `MYSQL_FERNET_KEY` | `DB_FERNET_KEY` | Fernet key for a `%%fernet%%` password |
 | `MSSQL_ODBC_DRIVER` | | | ODBC driver name for `-E` |
 
 The generic names are read only from an `--env-file`, never from the process environment.
